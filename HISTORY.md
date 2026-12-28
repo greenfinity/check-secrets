@@ -41,6 +41,10 @@ exits, but for a folder with the name of an env file (below).
   file: `--tree` no longer tells of an env file that was committed by mistake, and
   `--commits` no longer tells of a commit that brought such a file in, or put a key into
   one, past the hook. The staged changes are answered "yes" for that commit as before.
+- The values that an env file committed on purpose has in `HEAD` are looked for of no env
+  file: a `.env.local` that repeats a setting of the committed `.env.development` got a
+  "yes" for it. Where such values are all the env files have, the answer is "nothing was
+  looked for", and its reason says so.
 - A folder with the name of an env file (a Python virtualenv called `.env`) is passed
   over. 0.1.0 answered "could not look", with exit 2, on every run.
 - A folder that git cannot open is "could not look", with exit 2: what is in it cannot be

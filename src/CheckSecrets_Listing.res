@@ -24,9 +24,15 @@
 //     stores them, with no filter of the repository run on them: what a reader of the
 //     repository sees is the stored text, and a value that is plain only on disk (a file
 //     git keeps encrypted) is a secret to them.
+//
+// The values that the env files committed on purpose have in the last commit are
+// published. They are left out of what is looked for of every env file, whichever has
+// them as well (`publishedBy`).
 
-// An env file that was read: as an answer names it, and the values to look for of it.
-type read = {name: string, values: array<string>}
+// An env file that was read: as an answer names it, the values to look for of it, and
+// those of its values that are not looked for because they are published: an env file
+// that is committed on purpose has them.
+type read = {name: string, values: array<string>, published: array<string>}
 
 %%private(
   // The paths of a list of git's, each ended by a NUL.
@@ -181,12 +187,13 @@ type read = {name: string, values: array<string>}
       }
     }
 
-  // These values without those of the others, a value taken as the search takes it:
-  // without the spaces around it.
-  let without = (values, others) => {
-    let others = others->Array.map(value => value->String.trim)
-    values->Array.filter(value => !(others->Array.includes(value->String.trim)))
-  }
+  // A value as the search takes it: without the spaces around it.
+  let plain = value => value->String.trim
+
+  // These values apart: those to look for, and those that are published, which an env
+  // file has that is committed on purpose.
+  let apart = (values, ~published) =>
+    values->Array.partition(value => !(published->Set.has(value->plain)))
 
   // The names git is asked the versions of a tracked env file by: the staged one, and
   // the committed one of a file that is committed on purpose.
@@ -198,12 +205,41 @@ type read = {name: string, values: array<string>}
       },
     )
 
+  // The text of the committed version of an env file that is committed on purpose. None
+  // for any other file, and where the last commit has no such file. `version` gives the
+  // text git has at a name, None when it has none.
+  let committed = ({read}: CheckSecrets_Files.file, ~version) =>
+    switch read {
+    | NotCommitted({committedAt}) => version(`HEAD:${committedAt}`)
+    | Whole | NotPublished => None
+    }
+
+  // The published values: every value that an env file has in the last commit which is
+  // committed on purpose, one that is tracked and that no rule ignores. They are in the
+  // repository for all to see, in that file, and are no secret in whichever env file
+  // they stand as well: a setting that .env.development and a .env.local share, the copy
+  // a build made, a link to a committed env file. An env file that is tracked although a
+  // rule ignores it publishes nothing: it is a mistake. Nor does what is only staged.
+  let publishedBy = (files, ~version) =>
+    files
+    ->Array.reduce(Ok([]), (all, file: CheckSecrets_Files.file) =>
+      all->Result.flatMap(all =>
+        switch file->committed(~version) {
+        | None => Ok(all)
+        | Some(text) =>
+          file.path
+          ->valuesOf(text)
+          ->Result.map(values => all->Array.concat(values->Array.map(plain)))
+        }
+      )
+    )
+    ->Result.map(Set.fromArray)
+
   // A tracked env file as it is read: the version on disk, when the file is there, and
   // the staged one, which is what a commit takes, whatever the file on disk was changed
-  // to since. Of a file that is committed on purpose, without the values of its
-  // committed version, which are given back too: they are in the repository for all to
-  // see. `version` gives the text git has at a name, None when it has none.
-  let tracked = (root, {path, unmerged, read}: CheckSecrets_Files.file, ~version) => {
+  // to since; without the published values. Of a file that is committed on purpose that
+  // leaves its changes, and None when it has none.
+  let tracked = (root, {path, unmerged} as file: CheckSecrets_Files.file, ~version, ~published) => {
     let staged = switch version(`:0:${path}`) {
     | Some(text) => path->valuesOf(text)
     // In a merge that is not finished the index has no one version of the file.
@@ -215,45 +251,32 @@ type read = {name: string, values: array<string>}
     ->Result.flatMap(disk =>
       staged->Result.map(staged => disk->Option.getOr([])->Array.concat(staged))
     )
-    ->Result.flatMap(values =>
-      switch read {
-      | Whole | NotPublished => Ok((Some({name: path, values}), []))
-      | NotCommitted({committedAt}) =>
-        switch version(`HEAD:${committedAt}`) {
-        // No such file in the last commit: nothing of it is committed, and it is read
-        // whole.
-        | None => Ok((Some({name: path, values}), []))
-        | Some(committed) =>
-          path
-          ->valuesOf(committed)
-          ->Result.map(committed => (
-            switch values->without(committed) {
-            | [] => None
-            | values => Some({name: path->CheckSecrets_Files.changesOf, values})
-            },
-            committed,
-          ))
-        }
+    ->Result.map(values => {
+      let (values, published) = values->apart(~published)
+      switch (file->committed(~version), values) {
+      | (Some(_), []) => None
+      | (Some(_), values) => Some({name: path->CheckSecrets_Files.changesOf, values, published})
+      // No such file in the last commit, or one that is there by mistake: read whole.
+      | (None, values) => Some({name: path, values, published})
       }
-    )
+    })
   }
 
-  // An env file git does not track, as it is read: the file on disk. A link that leads
-  // to a folder is no env file, as a folder is none. Of a file in a folder that is
-  // ignored as a whole, without the values that are committed on purpose.
+  // An env file git does not track, as it is read: the file on disk, without the
+  // published values. A link that leads to a folder is no env file, as a folder is none.
+  // A file in a folder that is ignored as a whole is none either when all it has is
+  // published: the copy a build made of a committed env file.
   let untracked = (root, {path, read}: CheckSecrets_Files.file, ~published) =>
     root
     ->onDisk(path, ~noFile=["EISDIR"])
     ->Result.map(values =>
-      switch (values, read) {
-      | (None, _) => None
-      | (Some(values), NotPublished) =>
-        switch values->without(published) {
-        | [] => None
-        | values => Some({name: path, values})
+      values->Option.flatMap(values => {
+        let (values, published) = values->apart(~published)
+        switch (read, values) {
+        | (NotPublished, []) => None
+        | _ => Some({name: path, values, published})
         }
-      | (Some(values), Whole | NotCommitted(_)) => Some({name: path, values})
-      }
+      })
     )
 
   // Each of these files with what `read` gives of it, the first Error instead.
@@ -265,37 +288,32 @@ type read = {name: string, values: array<string>}
 
 // The env files of the worktree with this top that are read, with their values, in the
 // order they are named. Every list is asked for and every file is read before anything is
-// answered. The tracked ones come first: what is committed on purpose of them is what is
-// left out of a file in a folder that is ignored as a whole.
+// answered.
 let readIn = (root, ~environment) =>
   root
   ->listed(~environment)
   ->Result.map(CheckSecrets_Files.planned)
   ->Result.flatMap(files => {
-    let (ofGit, others) = files->Array.partition(({tracked}) => tracked)
+    let ofGit = files->Array.filter(({tracked}) => tracked)
     let names = ofGit->Array.flatMap(versionsOf)
     CheckSecrets_Git.blobs(root, names, ~environment)->Result.flatMap(texts => {
-      let version = name =>
-        names
-        ->Array.indexOfOpt(name)
-        ->Option.flatMap(index => texts->Array.get(index))
-        ->Option.flatMap(text => text)
-      ofGit
-      ->each(file => root->tracked(file, ~version))
-      ->Result.flatMap(
-        ofGit => {
-          let published = ofGit->Array.flatMap(((_, (_, committed))) => committed)
-          others
-          ->each(file => root->untracked(file, ~published))
-          ->Result.map(
-            others =>
-              ofGit
-              ->Array.map(((file, (read, _))) => (file, read))
-              ->Array.concat(others)
-              ->Array.toSorted(((one, _), (other, _)) => String.compare(one.path, other.path))
-              ->Array.filterMap(((_, read)) => read),
-          )
-        },
+      let texts = Map.fromArray(
+        names->Array.mapWithIndex(
+          (name, index) => (name, texts->Array.get(index)->Option.flatMap(text => text)),
+        ),
       )
+      let version = name => texts->Map.get(name)->Option.flatMap(text => text)
+      ofGit
+      ->publishedBy(~version)
+      ->Result.flatMap(
+        published =>
+          files->each(
+            file =>
+              file.tracked
+                ? root->tracked(file, ~version, ~published)
+                : root->untracked(file, ~published),
+          ),
+      )
+      ->Result.map(read => read->Array.filterMap(((_, read)) => read))
     })
   })

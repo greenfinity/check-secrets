@@ -442,6 +442,7 @@ let repositoryFrom = (~ignore, ~committed, ~written) => {
     ->expect
     ->toEqual((Some(0), "no: no value of .env (its changes) is in the staged changes"))
   })
+  // What is left of the file beside its short change is what is committed of it.
   "is nothing to look for when the changes of the file hold no value of 8 characters"->test(() => {
     let repository = filled()
     repository->write(".env", `SETTING=${known}\nKEY=a-placeholder-for-the-key\nPORT=8080\n`)
@@ -450,7 +451,7 @@ let repositoryFrom = (~ignore, ~committed, ~written) => {
     ->expect
     ->toEqual((
       Some(0),
-      "nothing was looked for: there is no value of 8 characters or more in .env (its changes)",
+      "nothing was looked for: there is no value of 8 characters or more in .env (its changes) that is not committed in an env file",
     ))
   })
   // git commit -a commits the file as it is on disk, from an index of its own.
@@ -638,6 +639,96 @@ let repositoryFrom = (~ignore, ~committed, ~written) => {
     let answered = repository->said([])
     `${repository}/closed`->TestLib_NodeJsGaps.Fs.chmodSync(0o755)
     answered->expect->toEqual((Some(0), "no: no value of .env.local is in the staged changes"))
+  })
+})
+
+// The values an env file has in the last commit that is committed on purpose are
+// published: in the repository for all to see, and no secret in whichever env file they
+// stand as well.
+"check-secrets, a value that a committed env file has"->describe(() => {
+  // A repository that commits .env.development on purpose, with a setting in it; then
+  // the env files of these names and texts, which git ignores.
+  let shared = `${known}-shared-with-all`
+  let sharing = written =>
+    repositoryFrom(
+      ~ignore=".env*.local\n",
+      ~committed=[(".env.development", `URL=${shared}\n`)],
+      ~written,
+    )
+  "is not looked for of a git-ignored env file that repeats it"->test(() => {
+    sharing([(".env.local", `URL=${shared}\nKEY=${secret}\n`)])
+    ->said(["--tree"])
+    ->expect
+    ->toEqual((
+      Some(0),
+      "no: no value of .env.local is in the tracked files and the staged changes",
+    ))
+  })
+  "is not looked for in a commit that changes its line"->test(() => {
+    let repository = sharing([(".env.local", `URL=${shared}\nKEY=${secret}\n`)])
+    repository->commit(".env.development", `URL=${shared}\nMODE=development\n`)
+    repository->answer(["--commits", "HEAD~1..HEAD"])->expect->toEqual((Some(0), "no"))
+  })
+  "leaves the other values of that env file to be found"->test(() => {
+    let repository = sharing([(".env.local", `URL=${shared}\nKEY=${secret}\n`)])
+    repository->stage("config.js", `const key = "${secret}";\n`)
+    repository->answer([])->expect->toEqual((Some(1), "yes"))
+  })
+  "is nothing to look for when it is all the env files have, and the reason says so"->test(() => {
+    sharing([(".env.local", `URL=${shared}\n`)])
+    ->said(["--tree"])
+    ->expect
+    ->toEqual((
+      Some(0),
+      "nothing was looked for: there is no value of 8 characters or more in .env.local that is not committed in an env file",
+    ))
+  })
+  // A committed link to another committed env file: git has where the link leads, and
+  // the values behind it are those of the other file.
+  "is not looked for behind a committed link to the env file that has it"->test(() => {
+    let repository = sharing([])
+    repository->write("packages/web/index.js", "export {};\n")
+    TestLib_NodeJsGaps.Fs.symlinkSync(
+      ~target="../../.env.development",
+      ~path=`${repository}/packages/web/.env.development`,
+    )
+    repository->git(["add", "-A"])
+    repository->git(["commit", "-q", "-m", "a link to the env file"])
+    repository->answer(["--tree"])->expect->toEqual((Some(0), "nothing was looked for"))
+  })
+  // Published is what the last commit has, and nothing that is on its way into one.
+  "is looked for while it is only staged into the committed env file"->test(() => {
+    let repository = sharing([(".env.local", `KEY=${secret}\n`)])
+    repository->stage(".env.development", `URL=${shared}\nKEY=${secret}\n`)
+    repository
+    ->said([])
+    ->expect
+    ->toEqual((
+      Some(1),
+      "yes: a value of .env.development (its changes), .env.local is in the staged changes. Do not commit or push it; take it out first.",
+    ))
+  })
+  // An env file that was committed against the rule that ignores it publishes nothing:
+  // what it had in the last commit is still a secret, here in another env file.
+  "is looked for when the env file that has it was committed by mistake"->test(() => {
+    let repository = repositoryFrom(
+      ~ignore=".env\n.env.*\n",
+      ~committed=[],
+      ~written=[(".env.local", `KEY=${secret}\n`), ("service/.env", `KEY=${secret}\n`)],
+    )
+    repository->git(["add", "-f", ".env.local"])
+    repository->git(["commit", "-q", "--no-verify", "-m", "an env file, by mistake"])
+    // Taken out of the mistaken file since, and staged so.
+    repository->write(".env.local", "KEY=a-placeholder-for-the-key\n")
+    repository->git(["add", "-f", ".env.local"])
+    repository->stage("config.js", `const key = "${secret}";\n`)
+    repository
+    ->said([])
+    ->expect
+    ->toEqual((
+      Some(1),
+      "yes: a value of .env.local, service/.env is in the staged changes. Do not commit or push it; take it out first.",
+    ))
   })
 })
 

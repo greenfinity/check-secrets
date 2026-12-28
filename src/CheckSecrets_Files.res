@@ -19,6 +19,10 @@
 //     it only the values are read that its committed version does not have: a key that was
 //     filled in on disk, or staged, in the place of a placeholder.
 //
+// What is left out of every env file that is read: the published values, those that an
+// env file committed on purpose has in the last commit. A .env.local that repeats a
+// setting of the committed .env.development holds no secret in it.
+//
 // A folder that git ignores as a whole (node_modules, the output of a build) is named by
 // git once and not walked through. The env files directly in it are read, for the values
 // that no env file has which is committed on purpose: a build copies such a file into its
@@ -87,14 +91,18 @@ type listed = {
   staged: array<staged>,
 }
 
-// How much of an env file is read.
+// How much of an env file is read. Of each, the published values are left out
+// (CheckSecrets_Listing): what an env file that is committed on purpose has in the last
+// commit.
 type read =
   // Every value of it.
   | Whole
-  // The values that the file the last commit has at this path does not have.
+  // The values that the file the last commit has at this path does not have: no env file
+  // to name when it has no such value.
   | NotCommitted({committedAt: string})
-  // The values that no env file has which is committed on purpose: of a file in a folder
-  // that is ignored as a whole, which may be a copy a build made of such a file.
+  // Every value of it, and no env file to name when all it has is published: a file in a
+  // folder that is ignored as a whole, which may be the copy a build made of a committed
+  // env file.
   | NotPublished
 
 // An env file to read: its path from the top of its worktree; whether git tracks it, and

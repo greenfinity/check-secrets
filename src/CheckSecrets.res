@@ -147,8 +147,16 @@ let line = answer =>
       ->Array.flatMap(((_, _, read)) => read->Array.flatMap(({values}) => values))
       ->CheckSecrets_Values.lookedFor {
       | [] =>
+        // The values that were left out as published are no values to look for: when they
+        // were all there was, the reason says so.
+        let published =
+          read
+          ->Array.flatMap(((_, _, read)) => read->Array.flatMap(({published}) => published))
+          ->CheckSecrets_Values.lookedFor
         NothingLookedFor(
-          `there is no value of ${CheckSecrets_Values.shortest->Int.toString} characters or more in ${files}`,
+          `there is no value of ${CheckSecrets_Values.shortest->Int.toString} characters or more in ${files}${published == []
+              ? ""
+              : " that is not committed in an env file"}`,
         )
       | values =>
         let search = CheckSecrets_Searcher.make(values)
