@@ -29,8 +29,9 @@
 //           file, or no value in any, and it says that nothing was looked for
 //   exit 1  "yes": a value is there
 //   exit 2  it could not look: git failed (a wrong range, not a repository), a file could
-//           not be read, the main worktree of a linked one was not found, the arguments
-//           are wrong. Never reported as "no".
+//           not be read, an env file is no UTF-8 text, the top of the working tree or the
+//           main worktree of a linked one was not found, the arguments are wrong. Never
+//           reported as "no".
 //
 // These are the statuses of the command, bin/check-secrets.mjs. It runs the compiled
 // entry point in a process of its own. The entry point's own statuses for "no" and "yes"
@@ -39,10 +40,11 @@
 // not load it, something was thrown, nothing ran. The modules: the arguments
 // (CheckSecrets_Arguments), where it looks (CheckSecrets_Worktrees), which files
 // (CheckSecrets_Files, CheckSecrets_Listing), their values (CheckSecrets_Values), the search
-// (CheckSecrets_Searcher), git (CheckSecrets_Git), the three things looked at
-// (CheckSecrets_Modes), where a value is and how a "yes" tells it (CheckSecrets_Places,
-// CheckSecrets_Report), and the entry point (CheckSecrets_Main), which only calls `main`
-// here.
+// (CheckSecrets_Searcher), the searches of what git shows as changes and of the commits
+// as they are stored (CheckSecrets_Diff, CheckSecrets_Stored), git (CheckSecrets_Git), the
+// three things looked at (CheckSecrets_Modes), where a value is and how a "yes" tells it
+// (CheckSecrets_Places, CheckSecrets_Report), and the entry point (CheckSecrets_Main),
+// which only calls `main` here.
 
 // What the check answers. Each carries what its line says after the first words.
 type answer =
@@ -100,7 +102,7 @@ let line = answer =>
   // The env files that are read, with their values: of the worktree the check runs in,
   // and of the main worktree when that is another. Both are read before anything is
   // answered: what could not be listed or read is no "no".
-  let readOf = ({root, main}: CheckSecrets_Worktrees.t, ~environment) =>
+  let readOf = ({root, environment, main}: CheckSecrets_Worktrees.t) =>
     switch (root->CheckSecrets_Listing.readIn(~environment), main) {
     | (Error(reason), _) => Error(reason)
     | (Ok(here), None) => Ok([(root, false, here)])
@@ -111,23 +113,24 @@ let line = answer =>
       }
     }
 
-  // Looks at what the mode names, and says what that was.
-  let look = async (mode: CheckSecrets_Arguments.t, ~root, ~search, ~environment) =>
+  // Looks at what the mode names, and says what that was. git is run in the top folder,
+  // in the environment that names the repository from there (CheckSecrets_Worktrees).
+  let look = async (mode: CheckSecrets_Arguments.t, ~root, ~searches, ~environment) =>
     switch mode {
     | Staged =>
-      (await CheckSecrets_Modes.staged(root, search, ~environment))->Result.map(() =>
+      (await CheckSecrets_Modes.staged(root, searches, ~environment))->Result.map(() =>
         "the staged changes"
       )
     | Tree =>
-      switch CheckSecrets_Modes.tree(root, search, ~environment) {
+      switch CheckSecrets_Modes.tree(root, searches.whole, ~environment) {
       | Error(reason) => Error(reason)
       | Ok() =>
-        (await CheckSecrets_Modes.staged(root, search, ~environment))->Result.map(() =>
+        (await CheckSecrets_Modes.staged(root, searches, ~environment))->Result.map(() =>
           "the tracked files and the staged changes"
         )
       }
     | Commits(range) =>
-      (await CheckSecrets_Modes.commits(root, range, search, ~environment))->Result.map(count =>
+      (await CheckSecrets_Modes.commits(root, range, searches, ~environment))->Result.map(count =>
         `the ${count->Int.toString} commit${count == 1 ? "" : "s"} of ${range}`
       )
     }
@@ -146,8 +149,8 @@ let line = answer =>
 
   // The answer for a worktree, once its top and its main worktree are known; and what
   // makes the lines that tell a "yes", when it is called.
-  let answerIn = async (worktrees: CheckSecrets_Worktrees.t, ~mode, ~environment) =>
-    switch worktrees->readOf(~environment) {
+  let answerIn = async (worktrees: CheckSecrets_Worktrees.t, ~mode) =>
+    switch worktrees->readOf {
     | Error(reason) => (CouldNotLook(reason), nothingToTell)
     | Ok(read) if read->Array.every(((_, _, read)) => read == []) => (
         NothingLookedFor(
@@ -186,11 +189,12 @@ let line = answer =>
           nothingToTell,
         )
       | values =>
-        let search = CheckSecrets_Searcher.make(values)
-        switch await mode->look(~root=worktrees.root, ~search, ~environment) {
+        let searches = CheckSecrets_Diff.searches(values)
+        let environment = worktrees.environment
+        switch await mode->look(~root=worktrees.root, ~searches, ~environment) {
         | Error(reason) => (CouldNotLook(reason), nothingToTell)
         // The answer is given here. What tells it is made after it, of a second look.
-        | Ok(what) if search.hit() => (
+        | Ok(what) if searches->CheckSecrets_Diff.hit => (
             Yes({files, what}),
             () =>
               read
@@ -199,7 +203,7 @@ let line = answer =>
                 ~mode,
                 ~root=worktrees.root,
                 ~environment,
-                ~first=search.found(),
+                ~first=searches->CheckSecrets_Diff.found,
               ),
           )
         | Ok(what) => (No({files, what}), nothingToTell)
@@ -219,7 +223,7 @@ let answered = async (~cwd, ~arguments, ~environment) =>
   | Some(mode) =>
     switch cwd->CheckSecrets_Worktrees.find(~environment) {
     | Error(reason) => (CouldNotLook(reason), nothingToTell)
-    | Ok(worktrees) => await worktrees->answerIn(~mode, ~environment)
+    | Ok(worktrees) => await worktrees->answerIn(~mode)
     }
   }
 

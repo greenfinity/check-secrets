@@ -4,12 +4,55 @@
 // Each takes the environment git runs with. None: that of the check's own process, which
 // is how the command runs it. Some: these variables and no other, which is how a test
 // keeps the configuration, the language and the GIT_DIR of the machine out of git. It
-// has no default, so that no caller leaves it out without saying so.
+// has no default, so that no caller leaves it out without saying so. Two variables of
+// either are not handed on to git as they are (`given` below).
+//
+// Where the repository, its working tree and its index are, git is told by variables of
+// the environment as well: CheckSecrets_Worktrees reads them once, and gives the
+// environment in which they are absolute paths.
 type environment = option<dict<string>>
+
+// What git is asked with every time, so that neither the git configuration of the person
+// who runs the check (of the system, of the user, of the repository, or of the
+// environment: GIT_CONFIG_COUNT, GIT_CONFIG_PARAMETERS) nor a variable of the environment
+// decides what git shows. A setting that a command has an option for is pinned by that
+// option, where the command is made (CheckSecrets_Modes); these are the ones that have
+// none, or that hold for every command:
+//   --no-replace-objects           a replace ref (git replace) shows another commit, tree
+//                                  or file in the place of the one that is there, and
+//                                  that is pushed.
+//   core.quotePath=false           the name of a file is shown as it is, and not with its
+//                                  bytes outside ASCII written as numbers.
+//   log.showRoot=true              the changes of a root commit are shown.
+//   diff.suppressBlankEmpty=false  an unchanged empty line of a diff has its mark, a
+//                                  space, as every other line has one (CheckSecrets_Diff).
+//   advice.graftFileDeprecated=false
+//                                  git says no word about a file of grafts, which the
+//                                  check itself names (`given` below): a word of git's on
+//                                  its standard error is taken for a list that is not
+//                                  whole (`whole` below).
+// What is given on the command line goes before every configuration, that of the
+// environment too. Two things have no option, and are taken care of in the environment
+// git gets (`given` below).
+let pinned = [
+  "--no-replace-objects",
+  "-c",
+  "core.quotePath=false",
+  "-c",
+  "log.showRoot=true",
+  "-c",
+  "diff.suppressBlankEmpty=false",
+  "-c",
+  "advice.graftFileDeprecated=false",
+]
 
 // The variables of an environment: those given, or those of the check's own process.
 let variables = (environment: environment) =>
   environment->Option.getOr(NodeJsGaps.Process.process->NodeJs.Process.env)
+
+// Whether a variable is set there, to more than nothing.
+let has = (environment, name) =>
+  environment->variables->Dict.get(name)->Option.mapOr(false, value => value != "")
 
 // The same environment without the variables of these names.
 let without = (environment, names): environment =>
@@ -24,8 +67,36 @@ let without = (environment, names): environment =>
   // The name of the git command, for a message.
   let command = args => args->Array.get(0)->Option.getOr("")
 
-  // The first line of what git wrote about a failure.
+  // Why git failed, out of what it wrote about it: the first line that says so (`fatal:`,
+  // `error:`). Before that line git may write hints and warnings, which are no reason: it
+  // writes one about the file of grafts the check itself names (`given` below). When no
+  // line says so, the first line that is none of those, or else the first line.
+  let reasonIn = text => {
+    let lines = text->String.trim->String.split("\n")
+    lines
+    ->Array.find(line => /^(fatal|error):/->RegExp.test(line))
+    ->Option.orElse(lines->Array.find(line => !(/^(hint|warning):/->RegExp.test(line))))
+    ->Option.orElse(lines->Array.get(0))
+    ->Option.getOr("")
+  }
+
+  // The first line of what git wrote, where any word of it is the matter.
   let firstLine = text => text->String.trim->String.split("\n")->Array.get(0)->Option.getOr("")
+
+  // The variables git is given: those of the environment, but for two that decide what
+  // git shows and that no option goes before.
+  //   GIT_DIFF_OPTS   the number of unchanged lines around a change, which git takes from
+  //                   it even when an option says another (--unified): it is taken out.
+  //   GIT_GRAFT_FILE  a file of grafts, which gives commits other parents than they have
+  //                   (.git/info/grafts when the variable is not set): a range is then
+  //                   read with commits missing that are in it, and that are pushed. It
+  //                   is set to the system's empty file, so that there is no graft.
+  let given = environment => {
+    let variables = environment->variables->Dict.copy
+    variables->Dict.delete("GIT_DIFF_OPTS")
+    variables->Dict.set("GIT_GRAFT_FILE", NodeJsGaps.Os.devNull)
+    variables
+  }
 )
 
 // How a git command ended: its status, None when it did not start or a signal ended it,
@@ -36,11 +107,11 @@ type ran = {status: option<int>, stdout: string, stderr: string, bytes: NodeJs.B
   let run = (cwd, args, ~environment: environment, ~input=?) => {
     let result = NodeJsGaps.ChildProcess.spawnSync(
       "git",
-      args,
+      pinned->Array.concat(args),
       {
         cwd,
         maxBuffer: 1 << 30,
-        env: ?environment,
+        env: environment->given,
         input: ?(input->Option.map(text => text->NodeJs.Buffer.fromString)),
       },
     )
@@ -57,11 +128,17 @@ type ran = {status: option<int>, stdout: string, stderr: string, bytes: NodeJs.B
   }
 
   let failed = (args, {stderr}) => Error(
-    `git ${args->command} failed${stderr == "" ? "" : `: ${stderr->firstLine}`}`,
+    `git ${args->command} failed${stderr == "" ? "" : `: ${stderr->reasonIn}`}`,
   )
 )
 
-// The output of a git command that must succeed.
+// What a git command that must succeed wrote, as bytes.
+let bytes = (cwd, args, ~environment: environment) => {
+  let ran = run(cwd, args, ~environment)
+  ran.status == Some(0) ? Ok(ran.bytes) : args->failed(ran)
+}
+
+// The same as text.
 let output = (cwd, args, ~environment: environment) => {
   let ran = run(cwd, args, ~environment)
   ran.status == Some(0) ? Ok(ran.stdout) : args->failed(ran)
@@ -104,14 +181,11 @@ let whole = (cwd, args, ~environment: environment, ~input=?, ~accepted=[0]) => {
           | [_, kind, size] =>
             switch size->Int.fromString {
             | Some(size) =>
-              let text =
-                bytes
-                ->NodeJs.Buffer.subarray(~start=lineEnd + 1, ~end_=lineEnd + 1 + size)
-                ->NodeJs.Buffer.toString
+              let file = bytes->NodeJs.Buffer.subarray(~start=lineEnd + 1, ~end_=lineEnd + 1 + size)
               bytes->answers(
                 lineEnd + 1 + size + 1,
                 // A folder or a commit at that name is no file.
-                found->Array.concat([kind == "blob" ? Some(text) : None]),
+                found->Array.concat([kind == "blob" ? Some(file) : None]),
               )
             | None => None
             }
@@ -122,13 +196,13 @@ let whole = (cwd, args, ~environment: environment, ~input=?, ~accepted=[0]) => {
     }
 )
 
-// The texts of the files git has at these names, in their order: ":0:<path>" for the
-// staged version of a path, "HEAD:<path>" for the one of the last commit. All of them are
-// asked of one git (cat-file --batch), which gives each as it is stored: no filter of the
-// repository is run on it. None for a name at which git has no file, or whose object is
-// missing. An Error when git failed, or did not answer every name: a name with a line end
-// in it is read as two.
-let blobs = (cwd, names, ~environment: environment) =>
+// The files git has at these names, in their order, each as the bytes it is: ":0:<path>"
+// for the staged version of a path, "HEAD:<path>" for the one of the last commit. All of
+// them are asked of one git (cat-file --batch), which gives each as it is stored: no
+// filter of the repository is run on it. None for a name at which git has no file, or
+// whose object is missing. An Error when git failed, or did not answer every name: a name
+// with a line end in it is read as two.
+let blobBytes = (cwd, names, ~environment: environment) =>
   if names == [] {
     Ok([])
   } else {
@@ -145,6 +219,12 @@ let blobs = (cwd, names, ~environment: environment) =>
     | _ => args->failed(ran)
     }
   }
+
+// The same as texts.
+let blobs = (cwd, names, ~environment: environment) =>
+  blobBytes(cwd, names, ~environment)->Result.map(files =>
+    files->Array.map(file => file->Option.map(bytes => bytes->NodeJs.Buffer.toString))
+  )
 
 %%private(
   let objectName = /^[0-9a-f]{40,64}$/
@@ -186,14 +266,86 @@ let files = (cwd, names, ~environment: environment) =>
     }
   }
 
-// Feeds the output of a git command to the search, all of it, as it arrives.
-let feed = (cwd, args, search: CheckSecrets_Searcher.t, ~environment: environment) =>
+// The paths of the index whose file in the working tree is not as the index has it: it
+// is not there, or it is another file than the one the index took down (another size,
+// another time, another place on the disk), whatever is in it. git is asked without
+// reading the files (diff-files), and by where a file is on the disk whatever the
+// configuration says of that (core.checkStat), and without asking a program that watches
+// the folder (core.fsmonitor). A file git could not look at it leaves out with a word on
+// its standard error, and ends with 0: a word there is an Error, as for a list that is
+// not whole.
+let changedInTree = (cwd, ~environment: environment) => {
+  let args = ["diff-files", "--name-only", "-z"]
+  let ran = run(
+    cwd,
+    ["-c", "core.checkStat=default", "-c", "core.fsmonitor=false"]->Array.concat(args),
+    ~environment,
+  )
+  switch ran.status {
+  | Some(0) if ran.stderr->String.trim == "" => Ok(ran.stdout->String.split("\u0000"))
+  | Some(0) => Error(`git ${args->command} could not look at every file: ${ran.stderr->firstLine}`)
+  | _ => args->failed(ran)
+  }
+}
+
+// The paths among these that git stores through a filter (the attribute `filter`, as a
+// tool has it that keeps a file encrypted in the repository): what git has of such a file
+// is not what is on disk.
+let filtered = (cwd, paths, ~environment: environment) =>
+  if paths == [] {
+    Ok([])
+  } else {
+    whole(
+      cwd,
+      ["check-attr", "-z", "--stdin", "filter"],
+      ~environment,
+      ~input=paths->Array.map(path => `${path}\u0000`)->Array.join(""),
+    )->Result.map(answered => {
+      // A path, the name of the attribute and what it is set to, each ended by a NUL.
+      let fields = answered->String.split("\u0000")
+      paths->Array.filter(path =>
+        fields->Array.someWithIndex(
+          (field, index) =>
+            field == path &&
+            fields->Array.get(index + 1) == Some("filter") &&
+            !(
+              ["unspecified", "unset", "set", ""]->Array.includes(
+                fields->Array.get(index + 2)->Option.getOr(""),
+              )
+            ),
+        )
+      )
+    })
+  }
+
+// Feeds the output of a git command to the search, all of it, as it arrives. `input`:
+// what the command is given to read, when it reads something.
+let feed = (
+  cwd,
+  args,
+  search: CheckSecrets_Searcher.t,
+  ~input: option<NodeJs.Buffer.t>=?,
+  ~environment: environment,
+) =>
   Promise.make((resolve, _) => {
     let child = NodeJsGaps.ChildProcess.spawn(
       "git",
-      args,
-      {cwd, stdio: ["ignore", "pipe", "pipe"], env: ?environment},
+      pinned->Array.concat(args),
+      {
+        cwd,
+        stdio: [input->Option.isSome ? "pipe" : "ignore", "pipe", "pipe"],
+        env: environment->given,
+      },
     )
+    switch (input, child->NodeJs.ChildProcess.stdin) {
+    | (Some(input), Some(stream)) =>
+      // A git that ends before it has read all of it fails, and says why below: that it
+      // reads no more is no second failure.
+      stream->NodeJs.Stream.onError(_ => ())->ignore
+      stream->NodeJs.Stream.write(input)->ignore
+      stream->NodeJs.Stream.end_
+    | _ => ()
+    }
     let stderr = ref("")
     child
     ->NodeJs.ChildProcess.stdout
@@ -220,7 +372,7 @@ let feed = (cwd, args, search: CheckSecrets_Searcher.t, ~environment: environmen
     ->NodeJs.ChildProcess.onClose(status =>
       // The status is null when a signal ended git, where the binding's type says int.
       if status->Nullable.make->Nullable.toOption != Some(0) {
-        resolve(Error(`git ${args->command} failed: ${stderr.contents->firstLine}`))
+        resolve(Error(`git ${args->command} failed: ${stderr.contents->reasonIn}`))
       } else {
         search.cut()
         resolve(Ok())

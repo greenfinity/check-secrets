@@ -181,3 +181,12 @@ let noneIn = (root, ~main=?) =>
   `there is no .env or .env.* to read in ${root}${main->Option.mapOr("", main =>
       `, nor in the main worktree ${main}`
     )} (.env.example is not read, nor what is committed of an env file that no rule ignores)`
+
+// Why an env file is not read when its bytes are no UTF-8 text (CheckSecrets_Values): as
+// what it is named, and the number of the first line that has such bytes.
+let notText = (name, ~line) =>
+  `${name} is not UTF-8 text: its line ${line->Int.toString} has bytes that are no UTF-8, or a NUL byte, as a file in UTF-16 has. Its values cannot be read as they are: save the file as UTF-8`
+
+// The same of the staged version of a tracked env file, which a commit would take.
+let stagedNotText = (path, ~line) =>
+  `the staged ${path} is not UTF-8 text: its line ${line->Int.toString} has bytes that are no UTF-8, or a NUL byte, as a file in UTF-16 has. Its values cannot be read as they are, and a commit would take it: save the file as UTF-8 and stage it again (git add), or take it out of what is staged`

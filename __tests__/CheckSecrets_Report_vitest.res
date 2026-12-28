@@ -907,32 +907,37 @@ let shown = (repository, args, text) => {
       false,
     ))
   })
-  // log.showRoot=false: git shows nothing of what the first commit of all brought in.
-  "a file the first commit of all brought in, where git is told not to show that"->test(() => {
-    let repository = folder()
-    repository->git(["init", "-q", "-b", "main"])
-    repository->write(".gitignore", ".env\n.env.*\n")
-    repository->write(name, "nothing\n")
-    repository->git(["add", "-A"])
-    repository->git(["commit", "-q", "-m", "first"])
-    repository->commitAll([(name, `nothing\n${second}\n`)])
-    repository->write(".env.local", `KEY=${secret}\nOTHER=${second}\n`)
-    repository->git(["config", "log.showRoot", "false"])
-    repository
-    ->shown(["--commits", "HEAD"], secret)
-    ->expect
-    ->toEqual((
-      Some(1),
-      [
-        `yes: a value of .env.local is in the 2 commits of HEAD. ${advice}`,
-        "  the value of KEY in .env.local:",
-        `    commit ${repository->short("HEAD")}: the name of a file, which is not shown`,
-        "  the value of OTHER in .env.local:",
-        `    commit ${repository->short("HEAD")}: ${unnamed}, line 2`,
-      ],
-      false,
-    ))
-  })
+  // log.showRoot=false would have git show nothing of what the first commit of all brought
+  // in: the check asks for it whatever the configuration says, so that commit is the
+  // first that has the value, and its name is not committed before it either.
+  "a file the first commit of all brought in, also where the configuration tells git not to show that"->test(
+    () => {
+      let repository = folder()
+      repository->git(["init", "-q", "-b", "main"])
+      repository->write(".gitignore", ".env\n.env.*\n")
+      repository->write(name, "nothing\n")
+      repository->git(["add", "-A"])
+      repository->git(["commit", "-q", "-m", "first"])
+      repository->commitAll([(name, `nothing\n${second}\n`)])
+      repository->write(".env.local", `KEY=${secret}\nOTHER=${second}\n`)
+      repository->git(["config", "log.showRoot", "false"])
+      repository
+      ->shown(["--commits", "HEAD"], secret)
+      ->expect
+      ->toEqual((
+        Some(1),
+        [
+          `yes: a value of .env.local is in the 2 commits of HEAD. ${advice}`,
+          "  the value of KEY in .env.local:",
+          `    commit ${repository->short("HEAD~1")}: the name of a file, which is not shown`,
+          "    and 1 other commit of the range",
+          "  the value of OTHER in .env.local:",
+          `    commit ${repository->short("HEAD")}: ${unnamed}, line 2`,
+        ],
+        false,
+      ))
+    },
+  )
   // A merge that is not finished: git lists the file, and the last commit has none of
   // that name.
   "a tracked file of a merge that is not finished, which the last commit does not have"->test(
@@ -1270,9 +1275,10 @@ let shown = (repository, args, text) => {
       ],
     ))
   })
-  // format.pretty=raw: the search reads the name of the commit's tree, and the second
-  // look, which asks for git's fuller form, does not.
-  "in what only a configured form of a commit shows: told, without a place"->test(() => {
+  // format.pretty=raw has git show the name of the commit's tree. The search asks for
+  // git's own form of a commit whatever the configuration says, and that form has no
+  // such name: a value that is one is not in what is looked at.
+  "not in what only a configured form of a commit would show: the name of its tree"->test(() => {
     let repository = repository()
     repository->commitAll([("config.js", `const key = "${secret}";\n`)])
     let tree = repository->gitOutput(["rev-parse", "HEAD^{tree}"])
@@ -1287,8 +1293,29 @@ let shown = (repository, args, text) => {
         `yes: a value of .env.local is in the 1 commit of HEAD~1..HEAD. ${advice}`,
         "  the value of KEY in .env.local:",
         `    commit ${repository->short("HEAD")}: config.js, line 1`,
-        "  the value of TREE in .env.local:",
+      ],
+    ))
+  })
+  // The search reads a change as the two files it is of, the marks taken off, and finds
+  // a value of several lines there. The second look reads the lines as git writes them,
+  // each behind its mark, and does not. (A value of several lines has no name of its
+  // file told: the other value is told by its line.)
+  "a value of several lines in a change: told, without a place"->test(() => {
+    let repository = repositoryOf(
+      Some(`KEY="made-up-first-line-0123\nmade-up-second-line-4567"\nOTHER=${second}\n`),
+    )
+    repository->stage("key.txt", `made-up-first-line-0123\nmade-up-second-line-4567\n${second}\n`)
+    repository
+    ->told([])
+    ->expect
+    ->toEqual((
+      Some(1),
+      [
+        `yes: a value of .env.local is in the staged changes. ${advice}`,
+        "  the value of line 1 in .env.local:",
         "    where it is could not be told: the second look, which names the places, did not find it",
+        "  the value of line 3 in .env.local:",
+        "    staged: key.txt, line 3",
       ],
     ))
   })

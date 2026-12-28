@@ -24,4 +24,13 @@ module Fs = {
   // The mode of a file: what makes a script one that can be run. rescript-nodejs has no
   // chmod.
   @module("node:fs") external chmodSync: (string, int) => unit = "chmodSync"
+
+  // A second name of a file, a hard link. rescript-nodejs has only the promise form.
+  @module("node:fs")
+  external linkSync: (~existingPath: string, ~newPath: string) => unit = "linkSync"
+
+  // A file written by a path given as bytes, for a name that is no valid UTF-8.
+  // rescript-nodejs' writeFileSync takes the path as a string only.
+  @module("node:fs")
+  external writeFileAtSync: (NodeJs.Buffer.t, NodeJs.Buffer.t) => unit = "writeFileSync"
 }
