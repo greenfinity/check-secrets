@@ -150,7 +150,6 @@ open Expect
     tracked: [],
     trackedThoughIgnored: [],
     staged: [],
-    changedOnDisk: [],
   }
   let whole = (path, ~tracked): CheckSecrets_Files.file => {
     path,
@@ -177,17 +176,39 @@ open Expect
     ->expect
     ->toEqual([whole("service/.env", ~tracked=false)])
   })
-  "one directly in a folder that is ignored as a whole is read whole"->test(() => {
-    {...nothing, ignored: [".a-tool/"], inIgnoredFolders: [".a-tool/.env.production.local"]}
-    ->planned
-    ->expect
-    ->toEqual([whole(".a-tool/.env.production.local", ~tracked=false)])
-  })
+  // It may be the copy a build made of a committed env file.
+  "of one directly in a folder that is ignored as a whole, what is not published is read"->test(
+    () => {
+      {...nothing, ignored: ["dist/"], inIgnoredFolders: ["dist/.env.production"]}
+      ->planned
+      ->expect
+      ->toEqual([
+        {path: "dist/.env.production", tracked: false, unmerged: false, read: NotPublished},
+      ])
+    },
+  )
+  // A folder that has no tracked file yet: git names it, and the env file in it too.
+  "one that git names by itself is read whole, though its folder was looked into as well"->test(
+    () => {
+      {
+        ...nothing,
+        ignored: ["packages/new/", "packages/new/.env.local"],
+        inIgnoredFolders: ["packages/new/.env.local"],
+      }
+      ->planned
+      ->expect
+      ->toEqual([whole("packages/new/.env.local", ~tracked=false)])
+    },
+  )
   "a pipe in the top folder is read whole"->test(() => {
     {...nothing, special: [".env"]}->planned->expect->toEqual([whole(".env", ~tracked=false)])
   })
-  "one that is committed and not changed is not read"->test(() => {
-    {...nothing, tracked: [".env.production", "web/.env.test"]}->planned->expect->toEqual([])
+  // Whether it was changed is not asked of git: its values are compared.
+  "of every one that is committed on purpose, what is not committed is read"->test(() => {
+    {...nothing, tracked: [".env.production", "web/.env.test", "config.js"]}
+    ->planned
+    ->expect
+    ->toEqual([changes(".env.production"), changes("web/.env.test")])
   })
   "one that is tracked although a rule ignores it is read whole"->test(() => {
     {...nothing, tracked: [".env.local"], trackedThoughIgnored: [".env.local"]}
@@ -200,12 +221,6 @@ open Expect
     ->planned
     ->expect
     ->toEqual([whole(".env.local", ~tracked=true)])
-  })
-  "of a committed one that is changed on disk, what is not committed is read"->test(() => {
-    {...nothing, tracked: [".env", ".env.test"], changedOnDisk: [".env", "config.js"]}
-    ->planned
-    ->expect
-    ->toEqual([changes(".env")])
   })
   "of a committed one with a staged change, what is not committed is read"->test(() => {
     {...nothing, tracked: [".env"], staged: [Changed(".env")]}
@@ -224,7 +239,7 @@ open Expect
     ->toEqual([changes("site/.env.production", ~committedAt="web/.env.production")])
   })
   "one of a merge that is not finished has no staged version to read"->test(() => {
-    {...nothing, tracked: [".env"], staged: [Unmerged(".env")], changedOnDisk: [".env"]}
+    {...nothing, tracked: [".env"], staged: [Unmerged(".env")]}
     ->planned
     ->expect
     ->toEqual([changes(".env", ~unmerged=true)])
@@ -235,14 +250,13 @@ open Expect
       tracked: [".env.local"],
       trackedThoughIgnored: [".env.local"],
       staged: [Changed(".env.local")],
-      changedOnDisk: [".env.local"],
     }
     ->planned
     ->expect
     ->toEqual([whole(".env.local", ~tracked=true)])
   })
   "a tracked one is read as a tracked one, in whatever other list it is"->test(() => {
-    {...nothing, special: [".env"], tracked: [".env"], changedOnDisk: [".env"]}
+    {...nothing, special: [".env"], inIgnoredFolders: [".env"], tracked: [".env"]}
     ->planned
     ->expect
     ->toEqual([changes(".env")])
@@ -250,14 +264,14 @@ open Expect
   "they are read and named in the order of their paths, tracked or not"->test(() => {
     {
       ...nothing,
-      ignored: ["web/.env.local", ".env.local"],
+      ignored: ["web/.env.local", ".env.local", "dist/"],
+      inIgnoredFolders: ["dist/.env"],
       tracked: ["service/.env"],
-      changedOnDisk: ["service/.env"],
     }
     ->planned
     ->Array.map(({path}) => path)
     ->expect
-    ->toEqual([".env.local", "service/.env", "web/.env.local"])
+    ->toEqual([".env.local", "dist/.env", "service/.env", "web/.env.local"])
   })
   "an answer names one of which only the changes were read as that"->test(() => {
     "service/.env"->CheckSecrets_Files.changesOf->expect->toBe("service/.env (its changes)")

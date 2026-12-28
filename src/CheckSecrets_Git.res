@@ -29,8 +29,8 @@ let without = (environment, names): environment =>
 )
 
 // How a git command ended: its status, None when it did not start or a signal ended it,
-// and what it wrote.
-type ran = {status: option<int>, stdout: string, stderr: string}
+// and what it wrote: as text, and the standard output as the bytes it is too.
+type ran = {status: option<int>, stdout: string, stderr: string, bytes: NodeJs.Buffer.t}
 
 %%private(
   let run = (cwd, args, ~environment: environment, ~input=?) => {
@@ -52,6 +52,7 @@ type ran = {status: option<int>, stdout: string, stderr: string}
         : result.status->Nullable.toOption,
       stdout: result.stdout->text,
       stderr: result.stderr->text,
+      bytes: result.stdout->Nullable.toOption->Option.getOr(NodeJs.Buffer.alloc(0)),
     }
   }
 
@@ -81,6 +82,69 @@ let whole = (cwd, args, ~environment: environment, ~input=?, ~accepted=[0]) => {
   | _ => args->failed(ran)
   }
 }
+
+%%private(
+  // What git cat-file --batch wrote, answer by answer. Of an object: a line with its
+  // name, its type and its size, then that many bytes, then a line end. Of a name that
+  // names no object, or one that is missing: a line that ends with "missing". None when
+  // what git wrote is not that.
+  let rec answers = (bytes, offset, found) =>
+    if offset >= bytes->NodeJs.Buffer.length {
+      Some(found)
+    } else {
+      switch bytes->NodeJs.Buffer.indexOfStringFrom("\n", ~offset) {
+      | -1 => None
+      | lineEnd =>
+        let line =
+          bytes->NodeJs.Buffer.subarray(~start=offset, ~end_=lineEnd)->NodeJs.Buffer.toString
+        if line->String.endsWith(" missing") {
+          bytes->answers(lineEnd + 1, found->Array.concat([None]))
+        } else {
+          switch line->String.split(" ") {
+          | [_, kind, size] =>
+            switch size->Int.fromString {
+            | Some(size) =>
+              let text =
+                bytes
+                ->NodeJs.Buffer.subarray(~start=lineEnd + 1, ~end_=lineEnd + 1 + size)
+                ->NodeJs.Buffer.toString
+              bytes->answers(
+                lineEnd + 1 + size + 1,
+                // A folder or a commit at that name is no file.
+                found->Array.concat([kind == "blob" ? Some(text) : None]),
+              )
+            | None => None
+            }
+          | _ => None
+          }
+        }
+      }
+    }
+)
+
+// The texts of the files git has at these names, in their order: ":0:<path>" for the
+// staged version of a path, "HEAD:<path>" for the one of the last commit. All of them are
+// asked of one git (cat-file --batch), which gives each as it is stored: no filter of the
+// repository is run on it. None for a name at which git has no file, or whose object is
+// missing. An Error when git failed, or did not answer every name: a name with a line end
+// in it is read as two.
+let blobs = (cwd, names, ~environment: environment) =>
+  if names == [] {
+    Ok([])
+  } else {
+    let args = ["cat-file", "--batch"]
+    let ran = run(
+      cwd,
+      args,
+      ~environment,
+      ~input=names->Array.map(name => `${name}\n`)->Array.join(""),
+    )
+    switch (ran.status, ran.bytes->answers(0, [])) {
+    | (Some(0), Some(found)) if found->Array.length == names->Array.length => Ok(found)
+    | (Some(0), _) => Error("git cat-file did not answer for every file it was asked for")
+    | _ => args->failed(ran)
+    }
+  }
 
 // Feeds the output of a git command to the search, all of it, as it arrives.
 let feed = (cwd, args, search: CheckSecrets_Searcher.t, ~environment: environment) =>

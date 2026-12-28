@@ -9,14 +9,21 @@
 //     that is ignored as a whole is named once and not walked through, so this costs as
 //     much in a repository with a large node_modules as in one without;
 //   - of each folder that is ignored as a whole, the names directly in it: one look, no
-//     deeper;
+//     deeper, and none into a folder that is a repository of its own (it has a .git);
 //   - of the top folder, the names that are neither a file nor a folder nor a link: a
 //     named pipe some tools keep an .env as, which git does not list;
 //   - the tracked files (git ls-files --cached), and which of those with the name of an
 //     env file a rule ignores (git check-ignore);
 //   - what the staged changes do to the index (git diff --cached), a file the last commit
 //     has byte for byte under another name told apart from a new one;
-//   - which tracked files are on disk not as the index has them (git diff-files).
+//   - of each tracked env file the staged version, and the committed one of a file that
+//     is committed on purpose, all in one run of git (cat-file --batch). Whether such a
+//     file was changed is not asked: git can be told to take a file for unchanged
+//     (git update-index --skip-worktree, a filter, a link that is committed), so the
+//     values on disk are always compared with the committed ones. Those are read as git
+//     stores them, with no filter of the repository run on them: what a reader of the
+//     repository sees is the stored text, and a value that is plain only on disk (a file
+//     git keeps encrypted) is a secret to them.
 
 // An env file that was read: as an answer names it, and the values to look for of it.
 type read = {name: string, values: array<string>}
@@ -41,6 +48,9 @@ type read = {name: string, values: array<string>}
     ->Array.reduce(Ok([]), (found, folder) =>
       found->Result.flatMap(found =>
         switch NodeJs.Path.join2(root, folder)->NodeJs.Fs.readdirSync {
+        // A repository of its own, a clone or another worktree kept in an ignored
+        // folder: its env files are its own, and it commits what it will.
+        | names if names->Array.includes(".git") => Ok(found)
         | names =>
           Ok(
             found->Array.concat(
@@ -133,26 +143,16 @@ type read = {name: string, values: array<string>}
                           root,
                           ["diff", "--cached", "--name-status", "--find-renames=100%", "-z"],
                           ~environment,
-                        )
-                        ->Result.map(CheckSecrets_Files.stagedOf)
-                        ->Result.flatMap(
-                          staged =>
-                            CheckSecrets_Git.output(
-                              root,
-                              ["diff-files", "--name-only", "-z"],
-                              ~environment,
-                            )->Result.map(
-                              (changed): CheckSecrets_Files.listed => {
-                                ignored,
-                                untracked,
-                                inIgnoredFolders,
-                                special,
-                                tracked,
-                                trackedThoughIgnored,
-                                staged,
-                                changedOnDisk: changed->paths,
-                              },
-                            ),
+                        )->Result.map(
+                          (staged): CheckSecrets_Files.listed => {
+                            ignored,
+                            untracked,
+                            inIgnoredFolders,
+                            special,
+                            tracked,
+                            trackedThoughIgnored,
+                            staged: staged->CheckSecrets_Files.stagedOf,
+                          },
                         ),
                     ),
                 ),
@@ -169,11 +169,11 @@ type read = {name: string, values: array<string>}
     | exception JsExn(error) => path->unread(error->codeOf)
     }
 
-  // The text of the file on disk. None for these codes, which say that it is no file to
-  // read: any other failure is an Error.
+  // The values of the file on disk. None for these codes, which say that it is no file
+  // to read: any other failure is an Error.
   let onDisk = (root, path, ~noFile) =>
     switch NodeJs.Path.join2(root, path)->NodeJs.Fs.readFileSync->NodeJs.Buffer.toString {
-    | text => Ok(Some(text))
+    | text => path->valuesOf(text)->Result.map(values => Some(values))
     | exception JsExn(error) =>
       switch error->codeOf {
       | Some(code) if noFile->Array.includes(code) => Ok(None)
@@ -181,87 +181,121 @@ type read = {name: string, values: array<string>}
       }
     }
 
-  // The values of a text, when there is one.
-  let valuesIf = (path, text) => text->Option.mapOr(Ok([]), text => path->valuesOf(text))
+  // These values without those of the others, a value taken as the search takes it:
+  // without the spaces around it.
+  let without = (values, others) => {
+    let others = others->Array.map(value => value->String.trim)
+    values->Array.filter(value => !(others->Array.includes(value->String.trim)))
+  }
 
-  // An env file that is read, by the rule of CheckSecrets_Files. None when there is
-  // nothing of it to read: a folder in its place, or a committed file with no value that
-  // its committed version does not have.
-  let read = (root, {path, tracked, unmerged, read}: CheckSecrets_Files.file, ~environment) =>
-    if !tracked {
-      // A link that leads to a folder is no env file, as a folder is none.
-      root
-      ->onDisk(path, ~noFile=["EISDIR"])
-      ->Result.flatMap(text =>
-        switch text {
-        | None => Ok(None)
-        | Some(text) => path->valuesOf(text)->Result.map(values => Some({name: path, values}))
-        }
-      )
-    } else {
-      // The version on disk, when the file is there, and the staged one: what would be
-      // committed is the staged one, whatever the file on disk was changed to since.
-      let staged = switch CheckSecrets_Git.output(
-        root,
-        ["cat-file", "blob", `:0:${path}`],
-        ~environment,
-      ) {
-      | Ok(text) => Ok(Some(text))
-      | Error(_) if unmerged => Ok(None)
-      | Error(reason) => Error(`the staged ${path} could not be read (${reason})`)
-      }
-      root
-      ->onDisk(path, ~noFile=["ENOENT", "EISDIR"])
-      ->Result.flatMap(disk => path->valuesIf(disk))
-      ->Result.flatMap(disk =>
-        staged
-        ->Result.flatMap(staged => path->valuesIf(staged))
-        ->Result.map(staged => disk->Array.concat(staged))
-      )
-      ->Result.flatMap(values =>
-        switch read {
-        | Whole => Ok(Some({name: path, values}))
-        | NotCommitted({committedAt}) =>
-          // No such file in the last commit: nothing of it is committed, and it is read
-          // whole.
-          switch CheckSecrets_Git.output(
-            root,
-            ["cat-file", "blob", `HEAD:${committedAt}`],
-            ~environment,
-          ) {
-          | Error(_) => Ok(Some({name: path, values}))
-          | Ok(committed) =>
-            path
-            ->valuesOf(committed)
-            ->Result.map(committed => {
-              let committed = committed->Array.map(value => value->String.trim)
-              switch values->Array.filter(
-                value => !(committed->Array.includes(value->String.trim)),
-              ) {
-              | [] => None
-              | values => Some({name: path->CheckSecrets_Files.changesOf, values})
-              }
-            })
-          }
-        }
-      )
+  // The names git is asked the versions of a tracked env file by: the staged one, and
+  // the committed one of a file that is committed on purpose.
+  let versionsOf = ({path, read}: CheckSecrets_Files.file) =>
+    [`:0:${path}`]->Array.concat(
+      switch read {
+      | NotCommitted({committedAt}) => [`HEAD:${committedAt}`]
+      | Whole | NotPublished => []
+      },
+    )
+
+  // A tracked env file as it is read: the version on disk, when the file is there, and
+  // the staged one, which is what a commit takes, whatever the file on disk was changed
+  // to since. Of a file that is committed on purpose, without the values of its
+  // committed version, which are given back too: they are in the repository for all to
+  // see. `version` gives the text git has at a name, None when it has none.
+  let tracked = (root, {path, unmerged, read}: CheckSecrets_Files.file, ~version) => {
+    let staged = switch version(`:0:${path}`) {
+    | Some(text) => path->valuesOf(text)
+    // In a merge that is not finished the index has no one version of the file.
+    | None if unmerged => Ok([])
+    | None => Error(`the staged ${path} could not be read`)
     }
+    root
+    ->onDisk(path, ~noFile=["ENOENT", "EISDIR"])
+    ->Result.flatMap(disk =>
+      staged->Result.map(staged => disk->Option.getOr([])->Array.concat(staged))
+    )
+    ->Result.flatMap(values =>
+      switch read {
+      | Whole | NotPublished => Ok((Some({name: path, values}), []))
+      | NotCommitted({committedAt}) =>
+        switch version(`HEAD:${committedAt}`) {
+        // No such file in the last commit: nothing of it is committed, and it is read
+        // whole.
+        | None => Ok((Some({name: path, values}), []))
+        | Some(committed) =>
+          path
+          ->valuesOf(committed)
+          ->Result.map(committed => (
+            switch values->without(committed) {
+            | [] => None
+            | values => Some({name: path->CheckSecrets_Files.changesOf, values})
+            },
+            committed,
+          ))
+        }
+      }
+    )
+  }
+
+  // An env file git does not track, as it is read: the file on disk. A link that leads
+  // to a folder is no env file, as a folder is none. Of a file in a folder that is
+  // ignored as a whole, without the values that are committed on purpose.
+  let untracked = (root, {path, read}: CheckSecrets_Files.file, ~published) =>
+    root
+    ->onDisk(path, ~noFile=["EISDIR"])
+    ->Result.map(values =>
+      switch (values, read) {
+      | (None, _) => None
+      | (Some(values), NotPublished) =>
+        switch values->without(published) {
+        | [] => None
+        | values => Some({name: path, values})
+        }
+      | (Some(values), Whole | NotCommitted(_)) => Some({name: path, values})
+      }
+    )
+
+  // Each of these files with what `read` gives of it, the first Error instead.
+  let each = (files, read) =>
+    files->Array.reduce(Ok([]), (all, file: CheckSecrets_Files.file) =>
+      all->Result.flatMap(all => file->read->Result.map(read => all->Array.concat([(file, read)])))
+    )
 )
 
 // The env files of the worktree with this top that are read, with their values, in the
 // order they are named. Every list is asked for and every file is read before anything is
-// answered.
+// answered. The tracked ones come first: what is committed on purpose of them is what is
+// left out of a file in a folder that is ignored as a whole.
 let readIn = (root, ~environment) =>
   root
   ->listed(~environment)
   ->Result.map(CheckSecrets_Files.planned)
-  ->Result.flatMap(files =>
-    files->Array.reduce(Ok([]), (all, file) =>
-      all->Result.flatMap(
-        all =>
-          root
-          ->read(file, ~environment)
-          ->Result.map(read => read->Option.mapOr(all, read => all->Array.concat([read]))),
+  ->Result.flatMap(files => {
+    let (ofGit, others) = files->Array.partition(({tracked}) => tracked)
+    let names = ofGit->Array.flatMap(versionsOf)
+    CheckSecrets_Git.blobs(root, names, ~environment)->Result.flatMap(texts => {
+      let version = name =>
+        names
+        ->Array.indexOfOpt(name)
+        ->Option.flatMap(index => texts->Array.get(index))
+        ->Option.flatMap(text => text)
+      ofGit
+      ->each(file => root->tracked(file, ~version))
+      ->Result.flatMap(
+        ofGit => {
+          let published = ofGit->Array.flatMap(((_, (_, committed))) => committed)
+          others
+          ->each(file => root->untracked(file, ~published))
+          ->Result.map(
+            others =>
+              ofGit
+              ->Array.map(((file, (read, _))) => (file, read))
+              ->Array.concat(others)
+              ->Array.toSorted(((one, _), (other, _)) => String.compare(one.path, other.path))
+              ->Array.filterMap(((_, read)) => read),
+          )
+        },
       )
-    )
-  )
+    })
+  })

@@ -476,6 +476,171 @@ let repositoryFrom = (~ignore, ~committed, ~written) => {
   })
 })
 
+// git can be told to take a file for unchanged, and then says so whatever is in it. What
+// is not committed of a committed env file is found by its values, not by asking git.
+"check-secrets, a key in a committed env file that git takes for unchanged"->describe(() => {
+  // A committed .env with a placeholder, the key in its place on disk, and the key in a
+  // staged file.
+  let filledWith = (~ignore=".env*.local\n", committed) => {
+    let repository = repositoryFrom(
+      ~ignore,
+      ~committed=[(".env", `SETTING=${known}\nKEY=a-placeholder-for-the-key\n`)]->Array.concat(
+        committed,
+      ),
+      ~written=[(".env", `SETTING=${known}\nKEY=${secret}\n`)],
+    )
+    repository
+  }
+  let withKeyStaged = repository => {
+    repository->stage("config.js", `export const key = "${secret}";\n`)
+    repository
+  }
+  let yes = (
+    Some(1),
+    "yes: a value of .env (its changes) is in the staged changes. Do not commit or push it; take it out first.",
+  )
+  "is found in a file that is marked to be skipped"->test(() => {
+    let repository = filledWith([])
+    repository->git(["update-index", "--skip-worktree", ".env"])
+    repository->withKeyStaged->said([])->expect->toEqual(yes)
+  })
+  "is found in a file that is marked as unchanged"->test(() => {
+    let repository = filledWith([])
+    repository->git(["update-index", "--assume-unchanged", ".env"])
+    repository->withKeyStaged->said([])->expect->toEqual(yes)
+  })
+  "is found in the main worktree's skipped file from a linked worktree"->test(() => {
+    let main = filledWith([])
+    main->git(["update-index", "--skip-worktree", ".env"])
+    main
+    ->linked
+    ->withKeyStaged
+    ->said([])
+    ->expect
+    ->toEqual((
+      Some(1),
+      `yes: a value of .env (its changes) of the main worktree (${main->top}) is in the staged changes. Do not commit or push it; take it out first.`,
+    ))
+  })
+  // A filter: git stores another text than the one on disk, and takes the file for
+  // unchanged. What a reader of the repository has is the stored text; the values that
+  // are plain only on disk are the secrets.
+  "is found in a file git stores through a filter, plain on disk only"->test(() => {
+    let repository = repositoryFrom(~ignore=".env*.local\n", ~committed=[], ~written=[])
+    repository->git(["config", "filter.hidden.clean", "tr a-z b-za"])
+    repository->git(["config", "filter.hidden.smudge", "tr b-za a-z"])
+    repository->write(".gitattributes", ".env filter=hidden\n")
+    repository->write(".env", `KEY=${secret}\n`)
+    repository->git(["add", ".gitattributes", ".env"])
+    repository->git(["commit", "-q", "-m", "an env file, stored through a filter"])
+    repository->withKeyStaged->said([])->expect->toEqual(yes)
+  })
+  // A committed link: what git has is where the link leads, not what is there.
+  "is found in a file outside the repository that a committed link leads to"->test(() => {
+    let repository = repositoryFrom(~ignore=".env*.local\n", ~committed=[], ~written=[])
+    let outside = `${folder()}/kept-elsewhere.env`
+    outside->NodeJs.Fs.writeFileSync(`KEY=${secret}\n`->NodeJs.Buffer.fromString)
+    TestLib_NodeJsGaps.Fs.symlinkSync(~target=outside, ~path=`${repository}/.env`)
+    repository->git(["add", ".env"])
+    repository->git(["commit", "-q", "-m", "a link to an env file"])
+    repository->withKeyStaged->said([])->expect->toEqual(yes)
+  })
+  // What cannot be compared is no "no". The folder can be listed and nothing in it can be
+  // read: git says nothing of it.
+  "exits 2 when the committed env file cannot be read on disk"->test(() => {
+    let repository = filledWith([("closed/.env.production", `SETTING=${known}-closed\n`)])
+    repository->stage("config.js", `export const key = "another";\n`)
+    `${repository}/closed`->TestLib_NodeJsGaps.Fs.chmodSync(0o444)
+    let {status, output} = repository->check([])
+    `${repository}/closed`->TestLib_NodeJsGaps.Fs.chmodSync(0o755)
+    (status, output->String.includes("no:"))->expect->toEqual((Some(2), false))
+  })
+  "exits 2 when the staged version of an env file cannot be read"->test(() => {
+    let repository = repository()
+    repository->commit("config.js", `const key = "another";\n`)
+    repository->git(["add", "-f", ".env.local"])
+    // The object of the staged file is taken away from under git; the commits of the
+    // range do not have it, and are read all the same.
+    let object = repository->gitOutput(["rev-parse", ":.env.local"])
+    `${repository}/.git/objects/${object->String.slice(~start=0, ~end=2)}/${object->String.slice(
+        ~start=2,
+      )}`->NodeJs.Fs.unlinkSync
+    let {status, output} = repository->check(["--commits", "HEAD~1..HEAD"])
+    (status, output->String.includes("no:"))->expect->toEqual((Some(2), false))
+  })
+})
+
+// A folder git ignores as a whole is looked into for env files, one look. What is found
+// there may be no secret of this repository.
+"check-secrets, an env file directly in a folder that git ignores as a whole"->describe(() => {
+  // A repository that commits .env.production on purpose, and a build that copied it
+  // into the top of its output.
+  let built = copy =>
+    repositoryFrom(
+      ~ignore=".env*.local\ndist/\n",
+      ~committed=[(".env.production", `SETTING=${known}-production\n`)],
+      ~written=[("dist/.env.production", copy)],
+    )
+  "is not read for the values that are committed on purpose: a build's copy"->test(() => {
+    built(`SETTING=${known}-production\n`)
+    ->answer(["--tree"])
+    ->expect
+    ->toEqual((Some(0), "nothing was looked for"))
+  })
+  "is read for a value that no committed env file has"->test(() => {
+    let repository = built(`SETTING=${known}-production\nKEY=${secret}\n`)
+    repository->commit("config.js", `const key = "${secret}";\n`)
+    repository
+    ->said(["--tree"])
+    ->expect
+    ->toEqual((
+      Some(1),
+      "yes: a value of dist/.env.production is in the tracked files and the staged changes. Do not commit or push it; take it out first.",
+    ))
+  })
+  "is not looked for with the committed values it has beside such a value"->test(() => {
+    let repository = built(`SETTING=${known}-production\nKEY=${secret}\n`)
+    repository
+    ->said(["--tree"])
+    ->expect
+    ->toEqual((
+      Some(0),
+      "no: no value of dist/.env.production is in the tracked files and the staged changes",
+    ))
+  })
+  // A linked worktree kept in an ignored folder of the main one: a repository of its own
+  // as far as its env files go, which commits what it will.
+  let withWorktreeInside = () => {
+    let main = repositoryFrom(~ignore=".env*.local\nside/\n", ~committed=[], ~written=[])
+    let side = `${main}/side`
+    main->git(["worktree", "add", "-q", "-b", "side", side])
+    side->commit(".env.production", `SETTING=${known}-production\n`)
+    (main, side)
+  }
+  "is not read when the folder is a worktree of its own: in the main worktree"->test(() => {
+    let (main, _) = withWorktreeInside()
+    main->answer(["--tree"])->expect->toEqual((Some(0), "nothing was looked for"))
+  })
+  "is not read when the folder is a worktree of its own: in that worktree"->test(() => {
+    let (_, side) = withWorktreeInside()
+    side->answer(["--tree"])->expect->toEqual((Some(0), "nothing was looked for"))
+  })
+  // Not this person's to read, the data of a container for one: git does not open the
+  // folder either, and the check goes on.
+  "is passed over when the folder cannot be opened"->test(() => {
+    let repository = repositoryFrom(
+      ~ignore=".env\n.env.*\nclosed/\n",
+      ~committed=[],
+      ~written=[("closed/.env", `KEY=${secret}\n`), (".env.local", `KEY=${second}\n`)],
+    )
+    repository->stage("config.js", `const key = "another";\n`)
+    `${repository}/closed`->TestLib_NodeJsGaps.Fs.chmodSync(0o000)
+    let answered = repository->said([])
+    `${repository}/closed`->TestLib_NodeJsGaps.Fs.chmodSync(0o755)
+    answered->expect->toEqual((Some(0), "no: no value of .env.local is in the staged changes"))
+  })
+})
+
 // A linked worktree (git worktree add) is a second checkout of the tracked files: the env
 // files, which git ignores, are in the main worktree only.
 "check-secrets in a linked worktree"->describe(() => {

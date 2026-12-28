@@ -34,8 +34,8 @@ exits, but for a folder with the name of an env file (below).
 - What is committed of an env file that no ignore rule names is no longer looked for: a
   repository that commits `.env.development`, `.env.production` or `.env.test` on purpose
   got a "yes" from `--tree` for values that are no secrets. Of such a file only the values
-  are read that its committed version (the one of `HEAD`) does not have, and an answer
-  names it as `.env (its changes)`. Read whole are the env files that are not committed
+  are read that its committed version (the one of `HEAD`) does not have, whether git takes
+  the file for changed or not, and an answer names it as `.env (its changes)`. Read whole are the env files that are not committed
   (ignored by git, only untracked, staged for their first commit), and those that are
   tracked although a rule ignores them. What this takes away, where no rule ignores the
   file: `--tree` no longer tells of an env file that was committed by mistake, and
@@ -46,7 +46,8 @@ exits, but for a folder with the name of an env file (below).
 - A folder that git cannot open is "could not look", with exit 2: what is in it cannot be
   listed.
 - In a folder that git ignores as a whole, the env files directly in it are read, and
-  nothing deeper.
+  nothing deeper; not for the values that are committed on purpose in an env file of the
+  repository, and not in a folder that is a repository of its own.
 - An answer names the env files by their paths from the root of the repository, and those
   of the main worktree as its files. The reason of "nothing was looked for" says what is
   not read.

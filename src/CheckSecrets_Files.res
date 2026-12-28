@@ -20,9 +20,9 @@
 //     filled in on disk, or staged, in the place of a placeholder.
 //
 // A folder that git ignores as a whole (node_modules, the output of a build) is named by
-// git once and not walked through. The env files directly in it are read; what is deeper
-// in it is not looked for: it was installed or built, a copy of a committed env file
-// among it.
+// git once and not walked through. The env files directly in it are read, for the values
+// that no env file has which is committed on purpose: a build copies such a file into its
+// output. What is deeper in the folder is not looked for: it was installed or built.
 let isSecretsFile = name =>
   name == ".env" || (name->String.startsWith(".env.") && name != ".env.example")
 
@@ -85,8 +85,6 @@ type listed = {
   trackedThoughIgnored: array<string>,
   // What the staged changes do to the paths of the index.
   staged: array<staged>,
-  // In the index, and on disk not as the index has them.
-  changedOnDisk: array<string>,
 }
 
 // How much of an env file is read.
@@ -95,23 +93,22 @@ type read =
   | Whole
   // The values that the file the last commit has at this path does not have.
   | NotCommitted({committedAt: string})
+  // The values that no env file has which is committed on purpose: of a file in a folder
+  // that is ignored as a whole, which may be a copy a build made of such a file.
+  | NotPublished
 
 // An env file to read: its path from the top of its worktree; whether git tracks it, and
 // so has a version of its own beside the one on disk; in a merge that is not finished it
 // has more than one, and none is read as the staged one.
 type file = {path: string, tracked: bool, unmerged: bool, read: read}
 
-// The env files to read of what was listed, in the order they are read and named. A
-// tracked env file that is committed, not ignored by a rule and not changed is not among
-// them: nothing of it is read.
+// The env files to read of what was listed, in the order they are read and named. Whether
+// a committed env file was changed is not asked of git, which can be told to take a file
+// for unchanged (a file marked to be skipped, a filter, a link): of every one that is
+// committed on purpose the values are compared with those of its committed version.
 let planned = (listed: listed) => {
   let tracked = listed.tracked->among
-  let untracked =
-    [listed.ignored, listed.untracked, listed.inIgnoredFolders, listed.special]
-    ->Array.flat
-    ->among
-    ->Array.filter(path => !(tracked->Array.includes(path)))
-    ->Array.map(path => {path, tracked: false, unmerged: false, read: Whole})
+  let untracked = [listed.ignored, listed.untracked, listed.special]->Array.flat->among
   let stagedAs = path =>
     listed.staged->Array.find(staged =>
       switch staged {
@@ -119,29 +116,34 @@ let planned = (listed: listed) => {
         staged == path
       }
     )
-  untracked
-  ->Array.concat(
-    tracked->Array.filterMap(path => {
+  [
+    untracked
+    ->Array.filter(path => !(tracked->Array.includes(path)))
+    ->Array.map(path => {path, tracked: false, unmerged: false, read: Whole}),
+    // Named by git one by one as well (a folder that has no tracked file yet): read whole.
+    listed.inIgnoredFolders
+    ->among
+    ->Array.filter(path => !(tracked->Array.includes(path) || untracked->Array.includes(path)))
+    ->Array.map(path => {path, tracked: false, unmerged: false, read: NotPublished}),
+    tracked->Array.map(path => {
       let staged = path->stagedAs
-      let file = read => Some({
+      {
         path,
         tracked: true,
         unmerged: switch staged {
         | Some(Unmerged(_)) => true
         | _ => false
         },
-        read,
-      })
-      switch staged {
-      | _ if listed.trackedThoughIgnored->Array.includes(path) => file(Whole)
-      | Some(Added(_)) => file(Whole)
-      | Some(Renamed({from})) => file(NotCommitted({committedAt: from}))
-      | Some(Unmerged(_)) | Some(Changed(_)) => file(NotCommitted({committedAt: path}))
-      | None =>
-        listed.changedOnDisk->Array.includes(path) ? file(NotCommitted({committedAt: path})) : None
+        read: switch staged {
+        | _ if listed.trackedThoughIgnored->Array.includes(path) => Whole
+        | Some(Added(_)) => Whole
+        | Some(Renamed({from})) => NotCommitted({committedAt: from})
+        | Some(Unmerged(_)) | Some(Changed(_)) | None => NotCommitted({committedAt: path})
+        },
       }
     }),
-  )
+  ]
+  ->Array.flat
   ->Array.toSorted((one, other) => String.compare(one.path, other.path))
 }
 
