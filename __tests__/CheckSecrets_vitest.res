@@ -8,93 +8,15 @@
 //
 // The parts of the check have cases of their own, called without a process:
 // CheckSecrets_Files_vitest (which files), CheckSecrets_Values_vitest (their values),
-// CheckSecrets_Arguments_vitest; the search is called here.
+// CheckSecrets_Arguments_vitest; the search is called here. Where the env files are, in
+// folders below the root, committed or not, and in the main worktree of a linked one, has
+// its cases in CheckSecrets_Where_vitest. What makes the repositories and runs the
+// command is shared with it: TestLib_Repository.
 open Vitest
 open Expect
+open TestLib_Repository
 
-// The repository root.
-let root = NodeJs.Process.process->NodeJs.Process.cwd
-
-// The command, as a person runs it.
-let script = `${root}/bin/check-secrets.mjs`
-
-let secret = "made-up-secret-0123456789"
-
-let environment = home =>
-  Dict.fromArray([
-    ("PATH", NodeJs.Process.process->NodeJs.Process.env->Dict.get("PATH")->Option.getOr("")),
-    ("HOME", home),
-    ("GIT_CONFIG_GLOBAL", "/dev/null"),
-    ("GIT_CONFIG_NOSYSTEM", "1"),
-  ])
-
-let folders = []
-
-afterAll(() =>
-  folders->Array.forEach(folder =>
-    folder->TestLib_NodeJsGaps.Fs.rmSync({recursive: true, force: true})
-  )
-)
-
-let folder = () => {
-  let folder = `${NodeJs.Os.tmpdir()}/check-secrets-`->TestLib_NodeJsGaps.Fs.mkdtempSync
-  folders->Array.push(folder)
-  folder
-}
-
-type ran = {status: option<int>, stdout: string, stderr: string}
-
-// A command run to its end in a repository, with the test's environment. The output comes
-// as buffers. The status is None when the command did not start or a signal ended it:
-// Node gives null then, where the binding's type says int.
-let run = (repository, command, args) => {
-  let result = NodeJs.ChildProcess.spawnSync(
-    command,
-    args,
-    {cwd: repository, env: environment(repository)},
-  )
-  {
-    status: result.status->Nullable.make->Nullable.toOption,
-    stdout: result.stdout->NodeJs.Buffer.toString,
-    stderr: result.stderr->NodeJs.Buffer.toString,
-  }
-}
-
-// The output of a git command that must succeed, trimmed.
-let gitOutput = (repository, args) => {
-  let result = repository->run("git", args)
-  if result.status != Some(0) {
-    JsError.throwWithMessage(`git ${args->Array.join(" ")}: ${result.stderr}`)
-  }
-  result.stdout->String.trim
-}
-
-let git = (repository, args) =>
-  repository
-  ->gitOutput(["-c", "user.name=Test", "-c", "user.email=test@example.invalid"]->Array.concat(args))
-  ->ignore
-
-let write = (repository, name, text) =>
-  `${repository}/${name}`->NodeJs.Fs.writeFileSync(text->NodeJs.Buffer.fromString)
-
-// A repository with one commit (a README) and the env files of these names and texts,
-// which git ignores but for .env.example, as here.
-let repositoryWith = envFiles => {
-  let repository = folder()
-  repository->git(["init", "-q", "-b", "main"])
-  repository->write(".gitignore", ".env\n.env.*\n!.env.example\n")
-  repository->write("README.md", "# a test\n")
-  repository->git(["add", "-A"])
-  repository->git(["commit", "-q", "-m", "first"])
-  envFiles->Array.forEach(((name, text)) => repository->write(name, text))
-  repository
-}
-
-// The same with a .env.local of this text, or with no env file.
-let repositoryOf = envFile =>
-  repositoryWith(envFile->Option.mapOr([], text => [(".env.local", text)]))
-
-let repository = () => repositoryOf(Some(`KEY=${secret}\n`))
+afterAll(cleanUp)
 
 // Takes the content of a file away from under git: the object of that revision
 // (":name" for the staged one, "HEAD:name" for the committed one) is deleted, so that a
@@ -111,36 +33,6 @@ let loseContent = (repository, revision) => {
 let loseStaged = (repository, name) => {
   repository->loseContent(`:${name}`)
   `${repository}/${name}`->NodeJs.Fs.unlinkSync
-}
-
-let stage = (repository, name, text) => {
-  repository->write(name, text)
-  repository->git(["add", name])
-}
-
-let commit = (repository, name, text) => {
-  repository->stage(name, text)
-  repository->git(["commit", "-q", "-m", `add ${name}`])
-}
-
-type outcome = {status: option<int>, answer: string, output: string}
-
-// The exit status of a command like check-secrets and the first word of what it printed.
-let checkWith = (repository, script, args) => {
-  let result = repository->run(script, args)
-  {
-    status: result.status,
-    answer: result.stdout->String.split(":")->Array.get(0)->Option.getOr(""),
-    output: result.stdout ++ result.stderr,
-  }
-}
-
-// The same of the command of this repository.
-let check = (repository, args) => repository->checkWith(script, args)
-
-let answer = (repository, args) => {
-  let {status, answer} = repository->check(args)
-  (status, answer)
 }
 
 // The search of the check itself, piece by piece as git's output arrives.

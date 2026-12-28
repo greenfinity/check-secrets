@@ -2,16 +2,18 @@
 
 A command that answers one question about a git repository: **is a value of its git-ignored env files in what is about to be committed or pushed?**
 
-It reads the env files of the repository root (`.env`, `.env.local`, …), and looks for each of their values, as it stands, in the staged changes, in the tracked files, or in the changes and messages of a range of commits. It answers "yes" or "no" in one line, and never prints a value or the line that holds one. When it could not look, it says so and never answers "no". Where it looks and can still miss a value is said below, under "What it does not find" and "Limits of this version": read them before a "no" is relied on.
+It reads the env files of the repository that are not committed (`.env`, `.env.local`, …, at its root and in every folder below it; in a linked worktree those of the main worktree as well), and looks for each of their values, as it stands, in the staged changes, in the tracked files, or in the changes and messages of a range of commits. It answers "yes" or "no" in one line, and never prints a value or the line that holds one. When it could not look, it says so and never answers "no". Where it looks and can still miss a value is said below, under "What it does not find" and "Limits of this version": read them before a "no" is relied on.
 
 It needs no list of patterns and knows no provider's key format: what it looks for is what the repository itself keeps secret.
 
 ## What it looks for
 
-- **Which files:** `.env` and every `.env.*` of the repository root (`.env.local`, `.env.development`, `.env.test.local`, …), whether or not git ignores them. `.env.example`, the one env file that is committed, is not read.
+- **Which files:** `.env` and every `.env.*` (`.env.local`, `.env.development`, `.env.test.local`, …) that is **not committed**, at the root of the repository and in every folder below it: the packages of a monorepo, a service beside them. That is an env file git ignores, where a repository keeps its secrets; and also one that is only untracked, or staged for its first commit, since an env file on its way into a commit is the very thing to stop.
+- **Which files not:** an env file that is committed. A repository that commits `.env.development`, `.env.production` or `.env.test` on purpose keeps no secret in them, and their values are in the tracked files by definition. `.env.example` is never read, committed or not. A folder that git ignores as a whole (`node_modules`, the output of a build) is not looked into: what is in it was installed or built, a copy of a committed env file among it. Nor is a repository of its own inside the worktree: a submodule, a clone, another worktree.
+- **In a linked worktree** (`git worktree add`): the env files of the main worktree as well, by the same rule. A linked worktree is a second checkout of the tracked files only, and has no git-ignored file until somebody puts one there; the secrets a commit made there could carry are in the main worktree. What is looked at, the staged changes, the tracked files or the commits, is the linked worktree's own. If it has env files itself, they are read too.
 - **Which values:** the value of every variable of each file, whatever its name, when it is 8 characters or longer. A shorter value (a port, a flag) is no secret and is everywhere.
 - **How a file is read:** with Node's own parser of env files (`util.parseEnv`): comments, `export`, quotes, spaces around `=` and CRLF line ends are understood. A shell that sources the same file reads some lines otherwise, and the check follows it in one case: an unquoted `#` inside a value (`NAME=abc#def`) is a part of the value for the shell and the start of a comment for the parser. So two things are looked for of each line that sets a variable: the value as the parser reads it, and the text after the `=` as it stands in the line: what is between the quotes of a quoted value, or else the text up to a comment (a `#` at its start or after a space). That is the shell's value of a plain line, not of every line a shell can read ("Limits of this version").
-- **Where:** in the repository of the working directory. Each value is looked for as the run of bytes it is in UTF-8, in what git shows of the staged changes or of the commits (a diff, in which a file git takes for binary is shown as text and a renamed file whole), or in the tracked files as they are on disk.
+- **Where:** in the repository of the working directory, from whichever of its folders the command is run. Each value is looked for as the run of bytes it is in UTF-8, in what git shows of the staged changes or of the commits (a diff, in which a file git takes for binary is shown as text and a renamed file whole), or in the tracked files as they are on disk.
 
 ## What it does not find
 
@@ -30,7 +32,10 @@ Cases in which the check looks, answers "no" or "nothing was looked for", and a 
 - **A line the shell ends before the line does** (`NAME=value; OTHER=1`): for the shell the value is `value`, and what is looked for is the text up to the end of the line, `value; OTHER=1`. The value alone is not found.
 - **An env file that is not UTF-8.** In a one-byte encoding such as Latin-1, a value with a character outside ASCII is not found; the other values of the file are. Of a UTF-16 file, with or without a byte order mark, no value is found, and the answer is a "no" all the same.
 - **A tracked file whose name is not valid UTF-8** is passed over by `--tree`, without a word.
-- **As a git hook in a linked worktree** (`git worktree add`): when the hook changes into a folder below the top of the worktree before it runs the check (a package below the repository root), the check takes that folder for the repository root. It finds no env file there, says "nothing was looked for" and ends with 0, and the commit goes through unchecked. The line names the folder it looked in.
+- **An env file in a folder that git ignores as a whole** is not read: git names such a folder once and does not walk through it, and neither does the check. A tool that keeps env files in a folder of its own which is ignored as a whole (`.a-tool/.env.production.local`) has them out of the check's sight, and a "no" says nothing of their values. Ignored by a rule that names the files and not the folder (`.a-tool/.env*`), they are read.
+- **A secret in an env file that is committed** is not looked for: the file is taken for one that is committed on purpose, whatever was written into it since. So `--tree` no longer tells of an env file that was committed by mistake; the staged changes are still answered "yes" for the commit that would bring one in (below).
+- **A linked worktree whose main worktree cannot be read.** Of a bare repository, which has no main worktree, only the linked worktree's own env files are read: where the secrets of such a repository are, the check cannot know. Where git cannot say which folder the main worktree is (a repository made with `git init --separate-git-dir`), the check says "could not look" in every linked worktree, and ends with 2.
+- **The commit that brings an env file in is answered "yes".** An env file that is staged for its first commit is not committed yet, and is read: its values are in the staged changes. That stops the commit of a `.env.local` that was added by mistake; it also stops the one commit that adds a `.env.production` on purpose, and the commit that ends a merge by hand when the other branch brought such a file in: each needs `git commit --no-verify`. From the next commit on the file is committed, and is not read.
 - **The commit that takes a value out is answered "yes" too.** The staged changes and `--commits` are searched as whole diffs: the added lines, the removed lines, and the unchanged lines around a change. With the check in a pre-commit hook, the commit that removes a value from a tracked file is stopped, and needs `git commit --no-verify`. The value stays in the history all the same: it has to be considered leaked, and replaced where it came from.
 
 ## The three modes
@@ -48,9 +53,22 @@ check-secrets --commits A..B     # the changes and the messages of these commits
 | Exit | Answer | The line it prints |
 | --- | --- | --- |
 | 0 | **no**: the values were looked for and none is there | `no: no value of .env.local is in the staged changes` |
-| 0 | **nothing was looked for**: there is no such env file, or no value of 8 characters in any | `nothing was looked for: there is no .env or .env.* in <root> (.env.example is not read)` |
+| 0 | **nothing was looked for**: there is no such env file, or no value of 8 characters in any | `nothing was looked for: there is no .env or .env.* to read in <root> (.env.example is not read, nor an env file that is committed)` |
 | 1 | **yes**: a value is there | `yes: a value of .env.local is in the staged changes. Do not commit or push it; take it out first.` |
-| 2 | **it could not look**: git failed (a wrong range, not a repository), a file could not be read, the arguments are wrong, or the check itself could not run | `check-secrets: could not look: <why>` (on the standard error) |
+| 2 | **it could not look**: git failed (a wrong range, not a repository), a file could not be read, the main worktree of a linked worktree was not found, the arguments are wrong, or the check itself could not run | `check-secrets: could not look: <why>` (on the standard error) |
+
+The line names the env files that were read, by their paths from the root of the repository, and never a value:
+
+```text
+no: no value of .env.local, service/.env, web/packages/site/.env.local is in the staged changes
+```
+
+In a linked worktree it says whose they are, and where the main worktree is:
+
+```text
+no: no value of .env.local, web/packages/site/.env.local of the main worktree (/home/me/project) is in the staged changes
+no: no value of .env.test.local of this worktree and .env.local of the main worktree (/home/me/project) is in the staged changes
+```
 
 A check that did not run must not reassure. So the command starts the check in a process of its own and takes only a status the check itself gives for an answer: when node could not load the check, when something was thrown, when the process ended without an answer or was ended by a signal, the command says "could not look" and exits with 2. Exit 0 always means that the check ran to its end.
 
@@ -107,7 +125,16 @@ To have git ask the question itself, call it from a hook, for example `.git/hook
 exec yarn check-secrets
 ```
 
-A commit goes through on exit 0 only: a "yes" stops it, and so does a check that could not look. Two limits of this version concern a hook ("Limits of this version"): in a linked worktree it has to run the check from the top of the worktree, and the commit that takes a value out is stopped as well.
+A commit goes through on exit 0 only: a "yes" stops it, and so does a check that could not look. Two limits of this version concern a hook ("Limits of this version"): the commit that brings an env file in is stopped, and so is the one that takes a value out.
+
+Where the `package.json` is in a folder below the root of the repository, the hook changes into that folder first; the check still reads the env files of the whole repository, and looks at all of the staged changes:
+
+```sh
+#!/bin/sh
+cd web && exec yarn check-secrets
+```
+
+The hooks of a repository are run in its linked worktrees too. There git tells a hook where the repository is in the hook's environment (`GIT_DIR`, `GIT_INDEX_FILE`), and the check goes by that for what is staged, finds the top of the linked worktree from whichever folder the hook is in, and reads the main worktree's env files without it. The package has to be installed in the linked worktree, as in any checkout: without it there is no command, and the hook fails.
 
 ## Development
 
@@ -131,7 +158,7 @@ yarn check-secrets --commits origin/main..HEAD
 
 Without a build the command says that it could not look, and exits with 2. It never builds by itself.
 
-The tests make small git repositories in the system's temporary folder and plant made-up values in made-up env files there. They need git, no network and no key, and nothing of the user's git configuration.
+The tests make small git repositories in the system's temporary folder, some with linked worktrees and pre-commit hooks, and plant made-up values in made-up env files there. They need git, no network and no key, and nothing of the user's git configuration.
 
 CI (`.github/workflows/ci.yaml`) installs, builds, tests, and runs the built command over the commits of a pull request, or over the tracked files on `main`. A runner has no env file, so the workflow writes one with a made-up value generated in the run: git then really reads the commits, and the step passes on a "no" only.
 

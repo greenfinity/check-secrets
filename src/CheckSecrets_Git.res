@@ -7,6 +7,19 @@
 // has no default, so that no caller leaves it out without saying so.
 type environment = option<dict<string>>
 
+// The variables of an environment: those given, or those of the check's own process.
+let variables = (environment: environment) =>
+  environment->Option.getOr(NodeJsGaps.Process.process->NodeJs.Process.env)
+
+// The same environment without the variables of these names.
+let without = (environment, names): environment =>
+  environment
+  ->variables
+  ->Dict.toArray
+  ->Array.filter(((name, _)) => !(names->Array.includes(name)))
+  ->Dict.fromArray
+  ->Some
+
 %%private(
   // The name of the git command, for a message.
   let command = args => args->Array.get(0)->Option.getOr("")

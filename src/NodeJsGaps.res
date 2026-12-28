@@ -15,6 +15,12 @@ module Util = {
   @module("node:util") external parseEnv: string => dict<string> = "parseEnv"
 }
 
+module Fs = {
+  // The path of a file or folder with every link on the way to it followed: two paths of
+  // one folder give the same. rescript-nodejs has no binding of it.
+  @module("node:fs") external realpathSync: string => string = "realpathSync"
+}
+
 module Error = {
   // The code of a system error (ENOENT, EISDIR, EACCES); an error of another kind has
   // none. rescript-nodejs types it as a string that is always there.

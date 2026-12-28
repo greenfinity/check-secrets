@@ -1,5 +1,5 @@
-// The gaps of rescript-nodejs (17.0.0) that only the tests need: temporary folders, copies
-// and links. What the check itself runs with is in src/NodeJsGaps.res. As there: nothing
+// The gaps of rescript-nodejs (17.0.0) that only the tests need: temporary folders, copies,
+// links and the mode of a file. What the check itself runs with is in src/NodeJsGaps.res. As there: nothing
 // rescript-nodejs has is declared again, and a binding leaves this file when that package
 // gets it.
 
@@ -20,4 +20,8 @@ module Fs = {
 
   // A link at `path` to `target`. rescript-nodejs has no symlink.
   @module("node:fs") external symlinkSync: (~target: string, ~path: string) => unit = "symlinkSync"
+
+  // The mode of a file: what makes a script one that can be run. rescript-nodejs has no
+  // chmod.
+  @module("node:fs") external chmodSync: (string, int) => unit = "chmodSync"
 }
