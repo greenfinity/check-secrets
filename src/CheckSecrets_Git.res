@@ -1,0 +1,76 @@
+// The git commands of check-secrets. A git that fails is no answer: each gives an Error
+// with the reason, which the tool reports as "could not look", never as "no".
+//
+// Each takes the environment git runs with. None: that of the check's own process, which
+// is how the command runs it. Some: these variables and no other, which is how a test
+// keeps the configuration, the language and the GIT_DIR of the machine out of git. It
+// has no default, so that no caller leaves it out without saying so.
+type environment = option<dict<string>>
+
+%%private(
+  // The name of the git command, for a message.
+  let command = args => args->Array.get(0)->Option.getOr("")
+
+  // The first line of what git wrote about a failure.
+  let firstLine = text => text->String.trim->String.split("\n")->Array.get(0)->Option.getOr("")
+)
+
+// The output of a git command that must succeed.
+let output = (cwd, args, ~environment: environment) => {
+  let result = NodeJsGaps.ChildProcess.spawnSync(
+    "git",
+    args,
+    {cwd, maxBuffer: 1 << 30, env: ?environment},
+  )
+  let text = buffer =>
+    buffer->Nullable.toOption->Option.mapOr("", buffer => buffer->NodeJs.Buffer.toString)
+  if result.error->Nullable.toOption->Option.isSome || result.status->Nullable.toOption != Some(0) {
+    let stderr = result.stderr->text
+    Error(`git ${args->command} failed${stderr == "" ? "" : `: ${stderr->firstLine}`}`)
+  } else {
+    Ok(result.stdout->text)
+  }
+}
+
+// Feeds the output of a git command to the search, all of it, as it arrives.
+let feed = (cwd, args, search: CheckSecrets_Searcher.t, ~environment: environment) =>
+  Promise.make((resolve, _) => {
+    let child = NodeJsGaps.ChildProcess.spawn(
+      "git",
+      args,
+      {cwd, stdio: ["ignore", "pipe", "pipe"], env: ?environment},
+    )
+    let stderr = ref("")
+    child
+    ->NodeJs.ChildProcess.stdout
+    ->Option.forEach(stream =>
+      stream->NodeJs.Stream.Readable.onData(piece => search.feed(piece))->ignore
+    )
+    child
+    ->NodeJs.ChildProcess.stderr
+    ->Option.forEach(stream =>
+      stream
+      ->NodeJs.Stream.Readable.onData(
+        piece => stderr := stderr.contents ++ piece->NodeJs.Buffer.toString,
+      )
+      ->ignore
+    )
+    child
+    ->NodeJs.ChildProcess.onError(error =>
+      resolve(
+        Error(`git ${args->command} did not start: ${error->JsExn.message->Option.getOr("")}`),
+      )
+    )
+    ->ignore
+    child
+    ->NodeJs.ChildProcess.onClose(status =>
+      // The status is null when a signal ended git, where the binding's type says int.
+      if status->Nullable.make->Nullable.toOption != Some(0) {
+        resolve(Error(`git ${args->command} failed: ${stderr.contents->firstLine}`))
+      } else {
+        search.cut()
+        resolve(Ok())
+      }
+    )
+    ->ignore
+  })

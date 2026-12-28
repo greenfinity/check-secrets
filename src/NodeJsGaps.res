@@ -1,0 +1,56 @@
+// The gaps of rescript-nodejs (17.0.0): the Node bindings the check runs with and that
+// package does not have, or types otherwise than Node behaves. Everything it has is used
+// from `NodeJs.*` (NodeJs.Fs, NodeJs.Buffer, NodeJs.Path, NodeJs.ChildProcess,
+// NodeJs.Stream, NodeJs.Process), never declared again here or in another file. This is
+// the one module of src/ that declares a Node external; what only the tests need is in
+// __tests__/test-lib/TestLib_NodeJsGaps.res. A binding goes away from either when
+// rescript-nodejs gets it.
+//
+// Every binding here and in rescript-nodejs is of a module of Node itself: the compiled
+// files import nothing of rescript-nodejs, which is a dependency of the build only.
+
+module Util = {
+  // Node's parser of env files: the variables of a file's text. rescript-nodejs has no
+  // binding of it.
+  @module("node:util") external parseEnv: string => dict<string> = "parseEnv"
+}
+
+module Error = {
+  // The code of a system error (ENOENT, EISDIR, EACCES); an error of another kind has
+  // none. rescript-nodejs types it as a string that is always there.
+  @get @return(nullable) external code: JsExn.t => option<string> = "code"
+}
+
+module ChildProcess = {
+  // A command run to its end. rescript-nodejs' options have no maxBuffer, and its result
+  // says that the status and the outputs are always there: for a command that did not
+  // start Node gives null for all three, and sets `error`. Without `env` the command has
+  // the environment of this process.
+  type spawnSyncOptions = {cwd: string, maxBuffer: int, env?: dict<string>}
+  type spawnSyncResult = {
+    status: Nullable.t<int>,
+    stdout: Nullable.t<NodeJs.Buffer.t>,
+    stderr: Nullable.t<NodeJs.Buffer.t>,
+    error: Nullable.t<JsExn.t>,
+  }
+  @module("node:child_process")
+  external spawnSync: (string, array<string>, spawnSyncOptions) => spawnSyncResult = "spawnSync"
+
+  // A command whose output arrives piece by piece. rescript-nodejs types `stdio` as one
+  // string for the three streams; here each has its own. The events of the child and of
+  // its streams are rescript-nodejs' (NodeJs.ChildProcess.onClose, NodeJs.Stream).
+  type spawnOptions = {cwd: string, stdio: array<string>, env?: dict<string>}
+  @module("node:child_process")
+  external spawn: (string, array<string>, spawnOptions) => NodeJs.ChildProcess.t = "spawn"
+}
+
+module Process = {
+  // The process itself, Node's global. rescript-nodejs' `NodeJs.Process.process` is the
+  // module "process" as a whole, which can be read and called but not set: an assignment
+  // to it throws.
+  @val external process: NodeJs.Process.t = "process"
+
+  // The status the process ends with, once it has nothing left to do. rescript-nodejs
+  // can read it only.
+  @set external setExitCode: (NodeJs.Process.t, int) => unit = "exitCode"
+}

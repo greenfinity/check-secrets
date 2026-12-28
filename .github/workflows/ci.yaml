@@ -1,0 +1,72 @@
+name: CI
+
+# Every pull request, from this repository or from a fork, and every push to main.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build, tests and the check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The whole history: the check below reads the commits of the pull request.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Use Node.js from .nvmrc
+        # No `cache: yarn`: it would run the global yarn 1.x before Corepack.
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+      - name: Enable Corepack
+        # Node 25+ ships without Corepack.
+        run: npm install -g corepack && corepack enable
+      - name: Install dependencies
+        # @greenfinity/rescript-vitest comes from npm.greenfinity.hu (.yarnrc.yml), which
+        # serves it without a token.
+        run: yarn install --immutable
+      - name: Build
+        # The compiled files are not committed: the tests and the command below run
+        # what this step writes.
+        run: yarn build
+      - name: Tests
+        # No network and no key: the tests make their git repositories, with made-up
+        # values, in the runner's temporary folder.
+        run: yarn test
+      # The repository checks itself with its own built command. A runner has no env
+      # file, and with none the check says that nothing was looked for before it reads a
+      # single commit: a wrong range would pass. So this step writes an env file, which
+      # git ignores, with one made-up value. The value is made in the run, 48 hexadecimal
+      # digits, and stands nowhere in the repository: one written out here would be in
+      # this very file, and the check would rightly say "yes" to it.
+      - name: A made-up value for the check to look for
+        run: printf 'CHECK_SECRETS_CI_MADE_UP=%s\n' "$(openssl rand -hex 24)" >.env.local
+      # With a value to look for, git reads the commits of the pull request (on a push:
+      # the tracked files), and the step passes on a "no" only: a range git cannot read
+      # ends with 2, and "nothing was looked for" fails the step as well. So these steps
+      # show that the built command looks through what was pushed, in a clean checkout.
+      # They cannot show a "yes" for a real secret, since a runner has none: that check
+      # is the one a person runs where the env files are, before a commit and a push.
+      - name: The check over the commits of the pull request
+        if: github.event_name == 'pull_request'
+        # Named, so that a command that fails before a pipe fails the step (pipefail).
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          yarn check-secrets --commits "$BASE..$HEAD" | tee "$RUNNER_TEMP/answer"
+          grep -q '^no: ' "$RUNNER_TEMP/answer"
+      - name: The check over the tracked files
+        if: github.event_name == 'push'
+        shell: bash
+        run: |
+          yarn check-secrets --tree | tee "$RUNNER_TEMP/answer"
+          grep -q '^no: ' "$RUNNER_TEMP/answer"
