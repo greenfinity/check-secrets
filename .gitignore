@@ -1,0 +1,13 @@
+node_modules/
+.yarn/*
+!.yarn/releases
+# The build: compiled files are not committed here. A release packs them.
+lib/
+*.res.mjs
+coverage/
+# Env files hold secrets: never committed. The example file holds none.
+.env
+.env.*
+!.env.example
+*.tgz
+.DS_Store

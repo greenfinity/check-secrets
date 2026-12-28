@@ -1,0 +1,14 @@
+{
+  "name": "@greenfinity/check-secrets",
+  "namespace": "checkSecrets",
+  "sources": [
+    {"dir": "src", "subdirs": true},
+    {"dir": "__tests__", "subdirs": true, "type": "dev"}
+  ],
+  "warnings": {"error": "+101"},
+  "suffix": ".res.mjs",
+  "compiler-flags": ["-bs-no-version-header"],
+  "package-specs": [{"module": "esmodule", "in-source": true}],
+  "dependencies": ["rescript-nodejs"],
+  "dev-dependencies": ["@greenfinity/rescript-vitest"]
+}

@@ -1,0 +1,232 @@
+#!/usr/bin/env bash
+# Releases the package to its registry (npm.greenfinity.hu), and to no other: it refuses
+# to go on when the package is outside the @greenfinity scope, or has no
+# publishConfig.registry set to that registry.
+#
+#   scripts/release <patch|minor|major>            e.g. scripts/release minor
+#   scripts/release <patch|minor|major> --dry-run  checks, builds, tests and lists the files
+#                                                  of the package; changes nothing
+#
+# The package has one version, one changelog (HISTORY.md) and tags of the form v<version>.
+#
+# The release: on a clean main that equals origin/main, and with a token the registry
+# names a user for, it installs, makes a clean build and tests it; bumps the version; writes the
+# changelog; runs the check itself on the two files it staged; commits them as
+# "chore(release): <name> <version>"; tags the commit; publishes with `yarn npm publish`
+# (the registry's token is in the user's ~/.yarnrc.yml, never in this repository). It does
+# not push: it ends by printing the two push commands, for the person to run.
+#
+# A release that stops after the bump has left something behind, and says what: the two
+# changed files and the command that takes them back, or the commit and the tag that
+# exist locally and must not be pushed before the package is published (`left` below).
+# It says so when a step failed and when a signal stopped it (Ctrl-C, Ctrl-\, a TERM, a
+# hangup, a closed pipe); only a KILL leaves it no word.
+set -euo pipefail
+
+usage() {
+  sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//' >&2
+  exit 2
+}
+
+bump="${1:-}"
+mode="${2:-}"
+
+case "$bump" in patch | minor | major) ;; *) usage ;; esac
+case "$mode" in "" | --dry-run) ;; *) usage ;; esac
+[ "$#" -le 2 ] || usage
+
+cd "$(dirname "$0")/.."
+
+name=$(node -p "require('./package.json').name")
+if [ "$(node -p "require('./package.json').private === true")" = true ]; then
+  echo "release: $name is private, it is not published" >&2
+  exit 1
+fi
+
+# Only to the one registry, and that by two things that both must hold: the @greenfinity
+# scope, which .yarnrc.yml maps to the registry, and the package's own
+# publishConfig.registry, which holds where that mapping is missing. A package without
+# either could go to npmjs.org.
+registry="https://npm.greenfinity.hu"
+case "$name" in
+@greenfinity/*) ;;
+*)
+  echo "release: $name is not in the @greenfinity scope; only @greenfinity packages are published, to $registry" >&2
+  exit 1
+  ;;
+esac
+published_to=$(node -p "(require('./package.json').publishConfig || {}).registry || ''")
+if [ "$published_to" != "$registry" ]; then
+  echo "release: package.json needs publishConfig.registry $registry (it has '${published_to}')" >&2
+  exit 1
+fi
+
+if [ -z "$mode" ]; then
+  branch=$(git branch --show-current)
+  if [ "$branch" != main ]; then
+    echo "release: on branch '$branch'; a release is made on main" >&2
+    exit 1
+  fi
+  if [ -n "$(git status --porcelain)" ]; then
+    echo "release: the working tree has changes; commit them or take them away first" >&2
+    exit 1
+  fi
+  git fetch origin main
+  if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]; then
+    # A release that was stopped after its commit is in this state too, and must not be
+    # pushed before its publish: no advice here to push without saying so.
+    ahead=$(git rev-list --count origin/main..HEAD)
+    if [ "$ahead" -eq 0 ]; then
+      echo "release: main is behind origin/main; pull first" >&2
+    elif git log -1 --format=%s | grep -q "^chore(release): "; then
+      echo "release: the last commit of main is a release commit that origin/main does not have: a release was stopped here. Do not push it, and do not release again: follow what the stopped release printed (ask the registry whether it has the version; the publish, if it has not; only then the two pushes)" >&2
+    else
+      echo "release: main has commits that origin/main does not have ($ahead). If a release was stopped here, do not push: follow what it printed. Otherwise push them first, and pull if main is behind as well" >&2
+    fi
+    exit 1
+  fi
+  # Can a publish be made at all? One request, with the user's token: who am I. It is
+  # asked as the publish will ask: for the package's scope, so that a token kept under the
+  # scope is found as well as one kept under the registry. yarn puts that question to the
+  # publish registry its configuration has for the scope, so that has to be the registry
+  # the package goes to. A name in the answer says that the registry knows the token, not
+  # that it will take the package. Without one the release would stop at its last step,
+  # after the commit and the tag; here it stops with nothing changed.
+  scope=${name#@}
+  scope=${scope%%/*}
+  asked_of=$(yarn config get "npmScopes[\"$scope\"].npmPublishRegistry" || true)
+  if [ "${asked_of%/}" != "$registry" ]; then
+    echo "release: yarn's configuration (.yarnrc.yml) needs npmPublishRegistry $registry for the scope $scope (it has '${asked_of}'). Nothing was changed" >&2
+    exit 1
+  fi
+  if answer=$(yarn npm whoami --scope "$scope" --publish); then
+    asked=answered
+  else
+    asked=failed
+  fi
+  [ -z "$answer" ] || echo "$answer"
+  # The name is the end of the first line yarn prints. A registry answers a request
+  # without a token it knows with no name at all, and yarn prints that as "undefined".
+  first=${answer%%$'\n'*}
+  user=${first##*: }
+  token_hint="A publish needs a token the registry names a user for, in your ~/.yarnrc.yml (yarn npm login --scope $scope --publish)"
+  if [ "$asked" = failed ]; then
+    echo "release: could not learn who your token for $registry belongs to (yarn's own words are above): the registry was not reached, it refused the token, or there is no token. Nothing was changed. $token_hint" >&2
+    exit 1
+  fi
+  case "$user" in
+  "" | undefined | null | *" undefined" | *" null")
+    echo "release: $registry answered the question who your token belongs to without a user name: that is how it answers a token it does not know. Nothing was changed. $token_hint" >&2
+    exit 1
+    ;;
+  esac
+fi
+
+# A clean build: the pack takes src/ as the build left it, and a plain build leaves the
+# compiled file of a source that is gone. The compiled files are not tracked, so this
+# changes nothing git knows of.
+yarn install --immutable
+yarn rescript:clean
+yarn build
+yarn test
+
+if [ "$mode" = --dry-run ]; then
+  echo
+  echo "release (dry run): $name is at $(node -p "require('./package.json').version"); a $bump release would pack these files:"
+  yarn pack --dry-run
+  echo "release (dry run): nothing was changed, tagged or published"
+  exit 0
+fi
+
+# From here on a release that stops has left something behind. What, and the way on from
+# there, depends on how far it got: `left` says it, whatever stopped the release, a step
+# that failed or a signal. It reads how far the release got from the repository itself
+# (is there a new commit, is there the tag), not from a note of the step that ran last: a
+# signal is handled after the step that was running, which may have done its work.
+start=$(git rev-parse HEAD)
+stage=releasing
+version=""
+tag=""
+
+# Asks the registry for the version, without a token.
+has_version() {
+  printf '%s\n' "  curl -s -o /dev/null -w '%{http_code}\\n' $registry/$name/$version"
+}
+
+left() {
+  status=$?
+  [ "$status" -ne 0 ] || return 0
+  # Nothing interrupts what is said here.
+  trap '' INT QUIT TERM HUP PIPE
+  committed=no
+  [ "$(git rev-parse HEAD)" = "$start" ] || committed=yes
+  tagged=no
+  if [ -n "$tag" ] && git rev-parse --quiet --verify "refs/tags/$tag" >/dev/null; then
+    tagged=yes
+  fi
+  {
+    echo
+    if [ "$stage" = published ]; then
+      echo "release: stopped after the publish: $name $version is published and tagged $tag. What is left is the two pushes:"
+      echo "  git push origin main"
+      echo "  git push origin $tag"
+    elif [ "$stage" = tag-exists ]; then
+      echo "release: stopped because the tag $tag exists already. Nothing was committed, tagged or published; package.json holds the bumped version. This takes the change back:"
+      echo "  git restore --staged --worktree package.json HISTORY.md"
+      echo "A second run would stop at the same tag. Before anything else, find out what the tag names, and whether the registry has the version (no token is needed; 200: it has it, 404: it has not):"
+      echo "  git show $tag"
+      has_version
+    elif [ "$committed" = no ]; then
+      echo "release: stopped before the release commit. Nothing was committed, tagged or published, but package.json (the version) and HISTORY.md (the changelog) may be changed. This takes the two files back:"
+      echo "  git restore --staged --worktree package.json HISTORY.md"
+      echo "After that the release can be run again."
+    elif [ "$tagged" = no ]; then
+      echo "release: stopped after the release commit and before its tag. The commit \"chore(release): $name $version\" exists locally and is NOT pushed; there is no tag $tag, and nothing was published. Do not run this script again: a second run is a second release. The way on is the tag and the publish alone:"
+      echo "  git tag $tag"
+      echo "  yarn npm publish"
+      echo "and only after the publish, the two pushes:"
+      echo "  git push origin main"
+      echo "  git push origin $tag"
+    else
+      echo "release: stopped at the publish. The release commit and the tag $tag exist locally. They are NOT pushed, and must not be pushed yet: the package may not be published. Do not run this script again: a second run is a second release. First ask the registry whether it has the version (no token is needed; 200: it has it, 404: it has not):"
+      has_version
+      echo "Only if it has not, the publish, and nothing else:"
+      echo "  yarn npm publish"
+      echo "And only once the registry has the version, the two pushes:"
+      echo "  git push origin main"
+      echo "  git push origin $tag"
+    fi
+  } >&2
+}
+trap left EXIT
+# A signal ends the script through `left` as well: without these, bash runs the EXIT trap
+# after a signal with a status of 0, and nothing would be said.
+trap 'exit 130' INT
+trap 'exit 131' QUIT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+trap 'exit 141' PIPE
+
+yarn version "$bump"
+version=$(node -p "require('./package.json').version")
+tag="v$version"
+if git rev-parse --quiet --verify "refs/tags/$tag" >/dev/null; then
+  stage=tag-exists
+  exit 1
+fi
+
+yarn changelog
+git add package.json HISTORY.md
+# The check itself, on what is staged: it stops the release with a "yes" (1) and when it
+# could not look (2).
+node bin/check-secrets.mjs
+git commit -m "chore(release): $name $version"
+git tag "$tag"
+
+yarn npm publish
+stage=published
+
+echo
+echo "release: $name $version is published and tagged $tag. Push the commit and that one tag:"
+echo "  git push origin main"
+echo "  git push origin $tag"

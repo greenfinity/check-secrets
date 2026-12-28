@@ -1,0 +1,61 @@
+{
+  "name": "@greenfinity/check-secrets",
+  "description": "A command that says whether a value of a repository's git-ignored env files is in the staged changes, in the tracked files or in a range of commits",
+  "version": "0.0.0",
+  "license": "MIT",
+  "author": "Balazs Ree <ree@greenfinity.hu>",
+  "type": "module",
+  "homepage": "https://github.com/greenfinity/check-secrets",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/greenfinity/check-secrets.git"
+  },
+  "bugs": {
+    "url": "https://github.com/greenfinity/check-secrets/issues"
+  },
+  "keywords": [
+    "secrets",
+    "env",
+    "dotenv",
+    "git",
+    "pre-commit",
+    "cli",
+    "rescript"
+  ],
+  "packageManager": "yarn@4.12.0",
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": "./bin/check-secrets.mjs",
+  "files": [
+    "bin",
+    "src",
+    "HISTORY.md"
+  ],
+  "publishConfig": {
+    "registry": "https://npm.greenfinity.hu"
+  },
+  "scripts": {
+    "build": "yarn rescript:build",
+    "rescript:clean": "rescript clean",
+    "rescript:build": "rescript build",
+    "rescript:dev": "rescript watch",
+    "test": "vitest --run --coverage",
+    "test:dev": "vitest",
+    "check-secrets": "node bin/check-secrets.mjs",
+    "prepack": "yarn build",
+    "changelog": "auto-changelog -p && git add HISTORY.md",
+    "release": "scripts/release"
+  },
+  "dependencies": {
+    "@rescript/runtime": "^12.3.1"
+  },
+  "devDependencies": {
+    "@greenfinity/rescript-vitest": "^0.4.1",
+    "@vitest/coverage-v8": "^2.1.9",
+    "auto-changelog": "^2.5.0",
+    "rescript": "^12.1.0",
+    "rescript-nodejs": "^17.0.0",
+    "vitest": "^2.1.8"
+  }
+}

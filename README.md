@@ -1,1 +1,169 @@
 # check-secrets
+
+A command that answers one question about a git repository: **is a value of its git-ignored env files in what is about to be committed or pushed?**
+
+It reads the env files of the repository root (`.env`, `.env.local`, …), and looks for each of their values, as it stands, in the staged changes, in the tracked files, or in the changes and messages of a range of commits. It answers "yes" or "no" in one line, and never prints a value or the line that holds one. When it could not look, it says so and never answers "no". Where it looks and can still miss a value is said below, under "What it does not find" and "Limits of this version": read them before a "no" is relied on.
+
+It needs no list of patterns and knows no provider's key format: what it looks for is what the repository itself keeps secret.
+
+## What it looks for
+
+- **Which files:** `.env` and every `.env.*` of the repository root (`.env.local`, `.env.development`, `.env.test.local`, …), whether or not git ignores them. `.env.example`, the one env file that is committed, is not read.
+- **Which values:** the value of every variable of each file, whatever its name, when it is 8 characters or longer. A shorter value (a port, a flag) is no secret and is everywhere.
+- **How a file is read:** with Node's own parser of env files (`util.parseEnv`): comments, `export`, quotes, spaces around `=` and CRLF line ends are understood. A shell that sources the same file reads some lines otherwise, and the check follows it in one case: an unquoted `#` inside a value (`NAME=abc#def`) is a part of the value for the shell and the start of a comment for the parser. So two things are looked for of each line that sets a variable: the value as the parser reads it, and the text after the `=` as it stands in the line: what is between the quotes of a quoted value, or else the text up to a comment (a `#` at its start or after a space). That is the shell's value of a plain line, not of every line a shell can read ("Limits of this version").
+- **Where:** in the repository of the working directory. Each value is looked for as the run of bytes it is in UTF-8, in what git shows of the staged changes or of the commits (a diff, in which a file git takes for binary is shown as text and a renamed file whole), or in the tracked files as they are on disk.
+
+## What it does not find
+
+- A value that is not there as it stands in the env file, byte for byte: one split across lines, or encoded (base64, URL-encoded, escaped, compressed). A "no" is about the plain value only.
+- A secret that is in no env file: a key that is only exported in the shell, or one the repository never had.
+- What the shell makes of a value by changing it: an expansion with `$`, a backslash outside single quotes, quotes inside the value.
+- Anything where the env files are not: on a machine without them (a CI runner, a fresh clone) there is nothing to look for, and the command says "nothing was looked for". The check belongs where the secrets are: on the machine of the person who commits and pushes.
+
+## Limits of this version
+
+Cases in which the check looks, answers "no" or "nothing was looked for", and a value is there all the same; and one in which its "yes" stands in the way.
+
+- **`--commits` reads `git log` with the git configuration of the person who runs it**, and a setting there can hide a part of the commits from it. Three are known. With `format.pretty` set to a format without the body of the message (`oneline`, for one), a value in a commit message is missed. With `log.showRoot` set to `false`, the changes of a root commit are missed. With `log.diffMerges` set to `off`, what a merge commit itself brought is missed.
+- **A value of several lines** (a quoted value with line ends in it, a PEM block) is found by `--tree` only, and only whole, as it stands in the env file. The staged changes and `--commits` are read as diffs, in which every line has a mark before it: there such a value is never found.
+- **An unquoted value that starts with `#`** (`NAME=#abc…`) is taken for a comment and is not looked for, though a shell that sources the file takes it for the value. In quotes (`NAME="#abc…"`) it is looked for.
+- **A line the shell ends before the line does** (`NAME=value; OTHER=1`): for the shell the value is `value`, and what is looked for is the text up to the end of the line, `value; OTHER=1`. The value alone is not found.
+- **An env file that is not UTF-8.** In a one-byte encoding such as Latin-1, a value with a character outside ASCII is not found; the other values of the file are. Of a UTF-16 file, with or without a byte order mark, no value is found, and the answer is a "no" all the same.
+- **A tracked file whose name is not valid UTF-8** is passed over by `--tree`, without a word.
+- **As a git hook in a linked worktree** (`git worktree add`): when the hook changes into a folder below the top of the worktree before it runs the check (a package below the repository root), the check takes that folder for the repository root. It finds no env file there, says "nothing was looked for" and ends with 0, and the commit goes through unchecked. The line names the folder it looked in.
+- **The commit that takes a value out is answered "yes" too.** The staged changes and `--commits` are searched as whole diffs: the added lines, the removed lines, and the unchanged lines around a change. With the check in a pre-commit hook, the commit that removes a value from a tracked file is stopped, and needs `git commit --no-verify`. The value stays in the history all the same: it has to be considered leaked, and replaced where it came from.
+
+## The three modes
+
+```sh
+check-secrets                    # the staged changes: before every commit
+check-secrets --tree             # every tracked file as it is on disk, and the staged changes
+check-secrets --commits A..B     # the changes and the messages of these commits, e.g. origin/main..HEAD: before a push
+```
+
+`--commits` takes one range, as `git log` reads it, and looks in what `git log` shows of those commits: their messages and their changes. A merge commit is compared with each of its parents, so what the merge itself brought is seen. A value that one commit of the range added and a later one took out is still a "yes": it is in the history that would be pushed. All of this holds with git's own defaults; three settings of a person's git configuration take a part of it away ("Limits of this version").
+
+## The three answers
+
+| Exit | Answer | The line it prints |
+| --- | --- | --- |
+| 0 | **no**: the values were looked for and none is there | `no: no value of .env.local is in the staged changes` |
+| 0 | **nothing was looked for**: there is no such env file, or no value of 8 characters in any | `nothing was looked for: there is no .env or .env.* in <root> (.env.example is not read)` |
+| 1 | **yes**: a value is there | `yes: a value of .env.local is in the staged changes. Do not commit or push it; take it out first.` |
+| 2 | **it could not look**: git failed (a wrong range, not a repository), a file could not be read, the arguments are wrong, or the check itself could not run | `check-secrets: could not look: <why>` (on the standard error) |
+
+A check that did not run must not reassure. So the command starts the check in a process of its own and takes only a status the check itself gives for an answer: when node could not load the check, when something was thrown, when the process ended without an answer or was ended by a signal, the command says "could not look" and exits with 2. Exit 0 always means that the check ran to its end.
+
+Before the package is installed there is no command at all, and what the package manager says then is no answer of the check: yarn, for one, ends with 1 in a project that is not installed, and prints no "yes".
+
+## Using it in a repository
+
+It needs Node 22 or later, and git.
+
+The package is published to the Greenfinity registry, `npm.greenfinity.hu`, where it is readable without a key. Map the scope to the registry: with yarn, in `.yarnrc.yml`:
+
+```yaml
+npmScopes:
+  greenfinity:
+    npmRegistryServer: "https://npm.greenfinity.hu"
+```
+
+or with npm or pnpm, in `.npmrc`:
+
+```ini
+@greenfinity:registry=https://npm.greenfinity.hu
+```
+
+Add it as a dev dependency:
+
+```sh
+yarn add --dev @greenfinity/check-secrets
+```
+
+and give it a script in `package.json`:
+
+```json
+{
+  "scripts": {
+    "check-secrets": "check-secrets"
+  }
+}
+```
+
+Then, from anywhere in the repository:
+
+```sh
+yarn check-secrets                               # before every commit
+yarn check-secrets --tree                        # the whole working tree
+yarn check-secrets --commits origin/main..HEAD   # before a push
+```
+
+The package holds its compiled files: the command runs after the install, with no ReScript build and no compiler in the repository that uses it. Its one dependency is the ReScript runtime the compiled files import.
+
+To have git ask the question itself, call it from a hook, for example `.git/hooks/pre-commit`:
+
+```sh
+#!/bin/sh
+exec yarn check-secrets
+```
+
+A commit goes through on exit 0 only: a "yes" stops it, and so does a check that could not look. Two limits of this version concern a hook ("Limits of this version"): in a linked worktree it has to run the check from the top of the worktree, and the commit that takes a value out is stopped as well.
+
+## Development
+
+The check is written in ReScript (`src/`, with the tests in `__tests__/`); the command, `bin/check-secrets.mjs`, is a short script of plain JavaScript that starts the compiled check.
+
+```sh
+nvm use                                    # Node from .nvmrc
+npm install -g corepack && corepack enable # once per Node install: Node 25+ ships without Corepack
+yarn install
+yarn build                                 # the ReScript build: writes the compiled files beside the sources
+yarn test                                  # vitest, over the compiled tests
+```
+
+**The compiled files (`*.res.mjs`) are not committed in this repository**; a release packs them. So here a build comes first: `yarn build` before `yarn test`, and before the repository checks itself with its own command:
+
+```sh
+yarn check-secrets                               # node bin/check-secrets.mjs: the staged changes
+yarn check-secrets --tree
+yarn check-secrets --commits origin/main..HEAD
+```
+
+Without a build the command says that it could not look, and exits with 2. It never builds by itself.
+
+The tests make small git repositories in the system's temporary folder and plant made-up values in made-up env files there. They need git, no network and no key, and nothing of the user's git configuration.
+
+CI (`.github/workflows/ci.yaml`) installs, builds, tests, and runs the built command over the commits of a pull request, or over the tracked files on `main`. A runner has no env file, so the workflow writes one with a made-up value generated in the run: git then really reads the commits, and the step passes on a "no" only.
+
+## Release
+
+A release is made from `main`, by a person with the registry's token in their `~/.yarnrc.yml`:
+
+```sh
+scripts/release minor --dry-run   # checks, builds, tests, lists the files of the package; changes nothing
+scripts/release minor             # or patch, major
+```
+
+The release refuses to start anywhere but on a clean `main` that equals `origin/main`, and it asks the registry first who the token in `~/.yarnrc.yml` belongs to (`yarn npm whoami --scope greenfinity --publish`, one request, put as the publish puts its own: a token kept under the scope is found as well as one kept under the registry). It goes on only when the answer names a user: when the question could not be answered, or the answer has no name in it, nothing could be published, and it stops with nothing changed. It installs, makes a clean build and tests it; bumps the version (`yarn version`); writes the changelog (`HISTORY.md`, by `auto-changelog` from the commits since the last tag); runs the check on what it staged; commits the two files as `chore(release): <name> <version>`; tags the commit `v<version>`; and publishes with `yarn npm publish` to `npm.greenfinity.hu`. It refuses a package that is not in the `@greenfinity` scope or has no `publishConfig.registry` of that registry, so that nothing goes to another registry. It does not push: it ends with the two commands for that, the commit and the one new tag.
+
+A release that stops after the bump has left something behind, and its last lines say what, whether a step failed or a signal stopped it (Ctrl-C, a TERM, a hangup; only a KILL leaves it no word):
+
+- **Stopped before the release commit** (the changelog failed, the check said "yes" or could not look): `package.json` and `HISTORY.md` may be changed and are not committed. `git restore --staged --worktree package.json HISTORY.md` takes them back, and the release can be run again.
+- **Stopped because the tag `v<version>` exists already:** the same command takes the bumped `package.json` back, but a second run would stop at the same tag. Before anything else, find out what the tag names (`git show v<version>`) and whether the registry has the version (the request below).
+- **Stopped at the publish:** the release commit and the tag `v<version>` exist locally. They are not pushed, and must not be pushed yet: the package may not be published, and it may be (a connection lost after the upload). The script must not be run again: a second run is a second release. First ask the registry whether it has the version, which needs no token:
+
+  ```sh
+  curl -s -o /dev/null -w '%{http_code}\n' https://npm.greenfinity.hu/@greenfinity/check-secrets/<version>   # 200: it has it; 404: it has not
+  ```
+
+  Only if it has not: `yarn npm publish`, and nothing else. And only once the registry has the version, the two pushes. (Stopped between the commit and its tag, the way on begins with `git tag v<version>`.)
+
+After a stopped release `main` is ahead of `origin/main`, and a second run of the script refuses to start. It says then that a release was stopped, and not to push.
+
+A feature branch never bumps the version: the release does.
+
+The package ships `bin/`, `src/` (the `.res` sources and the compiled `.res.mjs` files), `HISTORY.md`, this README and the licence; no test and no env file. A pack builds first (`prepack`), so that it holds the compiled files whoever makes it.
+
+## Licence
+
+[MIT](LICENSE).
