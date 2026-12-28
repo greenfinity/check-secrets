@@ -95,9 +95,25 @@ let repositoryFrom = (~ignore, ~committed, ~written) => {
     repository->stage("config.js", `const key = "${secret}";\n`)
     repository->answer([])->expect->toEqual((Some(0), "nothing was looked for"))
   })
-  // What is in such a folder was installed or built: a package that ships an env file, a
-  // build that copies a committed one.
-  "does not look into a folder git ignores as a whole, node_modules for one"->test(() => {
+  // A folder git ignores as a whole is named by git once, and not walked through: the env
+  // files directly in it are read, and nothing deeper. What is deeper was installed or
+  // built: a package that ships an env file, a build that copies a committed one.
+  "reads an env file directly in a folder that git ignores as a whole"->test(() => {
+    let repository = repositoryFrom(
+      ~ignore=".a-tool/\n",
+      ~committed=[],
+      ~written=[(".a-tool/.env.production.local", `KEY=${secret}\n`)],
+    )
+    repository->stage("config.js", `const key = "${secret}";\n`)
+    repository
+    ->said([])
+    ->expect
+    ->toEqual((
+      Some(1),
+      "yes: a value of .a-tool/.env.production.local is in the staged changes. Do not commit or push it; take it out first.",
+    ))
+  })
+  "does not look deeper into such a folder, node_modules for one"->test(() => {
     let repository = repositoryFrom(
       ~ignore=".env\n.env.*\nnode_modules/\n",
       ~committed=[],
@@ -106,33 +122,104 @@ let repositoryFrom = (~ignore, ~committed, ~written) => {
     repository->stage("config.js", `const key = "${secret}";\n`)
     repository->answer([])->expect->toEqual((Some(0), "nothing was looked for"))
   })
-  // The same folder, kept out of git by a rule that names its env files and not the folder
-  // itself: git lists them one by one.
-  "reads an env file that a rule ignores by its name, in a folder of nothing else"->test(() => {
-    let repository = repositoryFrom(
-      ~ignore=".a-tool/.env*\n",
-      ~committed=[],
-      ~written=[(".a-tool/.env.production.local", `KEY=${secret}\n`)],
-    )
-    repository->stage("config.js", `const key = "${secret}";\n`)
-    repository->answer([])->expect->toEqual((Some(1), "yes"))
-  })
-  "does not read one in a folder of its own that is ignored as a whole"->test(() => {
+  "does not look a folder down in a folder of a tool that is ignored as a whole"->test(() => {
     let repository = repositoryFrom(
       ~ignore=".a-tool/\n",
       ~committed=[],
-      ~written=[(".a-tool/.env.production.local", `KEY=${secret}\n`)],
+      ~written=[(".a-tool/output/.env.production.local", `KEY=${secret}\n`)],
     )
     repository->stage("config.js", `const key = "${secret}";\n`)
     repository->answer([])->expect->toEqual((Some(0), "nothing was looked for"))
   })
+  // The same folder, kept out of git by a rule that names its env files and not the folder
+  // itself: git lists them one by one, at any depth.
+  "reads an env file that a rule ignores by its name, a folder down in such a folder"->test(() => {
+    let repository = repositoryFrom(
+      ~ignore=".a-tool/**/.env*\n",
+      ~committed=[],
+      ~written=[(".a-tool/output/.env.production.local", `KEY=${secret}\n`)],
+    )
+    repository->stage("config.js", `const key = "${secret}";\n`)
+    repository->answer([])->expect->toEqual((Some(1), "yes"))
+  })
   "exits 2 when an env file in a package folder cannot be read"->test(() => {
     let repository = monorepo()
     repository->stage("config.js", `const key = "another";\n`)
-    // A folder in the file's place.
-    `${repository}/service/.env.local`->NodeJs.Fs.mkdirSync
+    // A link that leads nowhere in the file's place.
+    repository->dangling("service/.env.local")
     let {status, output} = repository->check([])
     (status, output->String.includes("no:"))->expect->toEqual((Some(2), false))
+  })
+  // git ends its list with 0 and a warning when it cannot open a folder: what is in that
+  // folder is then not in the list.
+  "exits 2 when git cannot open a folder of the repository"->test(() => {
+    let repository = repositoryWith([("closed/.env", `KEY=${secret}\n`)])
+    repository->stage("config.js", `const key = "${secret}";\n`)
+    `${repository}/closed`->TestLib_NodeJsGaps.Fs.chmodSync(0o000)
+    let {status, output} = repository->check([])
+    `${repository}/closed`->TestLib_NodeJsGaps.Fs.chmodSync(0o755)
+    (status, output->String.includes("no:"))->expect->toEqual((Some(2), false))
+  })
+})
+
+// A folder is no env file, whatever its name: a Python virtualenv is often called .env.
+"check-secrets, a folder with the name of an env file"->describe(() => {
+  let virtualenv = written =>
+    repositoryFrom(
+      ~ignore=".env\n.env.*\n",
+      ~committed=[],
+      ~written=[
+        (".env/pyvenv.cfg", "home = /usr/bin\n"),
+        ("service/.env/pyvenv.cfg", "home = /usr/bin\n"),
+      ]->Array.concat(written),
+    )
+  "is passed over at the root and below it, and the env files are read"->test(() => {
+    let repository = virtualenv([("web/.env.local", `KEY=${secret}\n`)])
+    repository->stage("config.js", `const key = "another";\n`)
+    repository
+    ->said([])
+    ->expect
+    ->toEqual((Some(0), "no: no value of web/.env.local is in the staged changes"))
+  })
+  "is nothing to look for when there is no env file beside it"->test(() => {
+    virtualenv([])->answer([])->expect->toEqual((Some(0), "nothing was looked for"))
+  })
+  "is passed over when it is only a link to a folder"->test(() => {
+    let repository = virtualenv([("web/.env.local", `KEY=${secret}\n`)])
+    TestLib_NodeJsGaps.Fs.symlinkSync(
+      ~target=`${repository}/service`,
+      ~path=`${repository}/web/.env.development.local`,
+    )
+    repository->stage("config.js", `const key = "${secret}";\n`)
+    repository->answer([])->expect->toEqual((Some(1), "yes"))
+  })
+})
+
+// Some tools keep the .env of a project as a named pipe, and write the secrets into it for
+// whoever reads it. git lists no pipe, so the top folder is looked into for one.
+"check-secrets, an .env that is a named pipe at the root"->describe(() => {
+  "is read, and its value found in the staged changes"->test(() => {
+    let repository = repositoryOf(None)
+    repository->stage("config.js", `const key = "${secret}";\n`)
+    repository
+    ->checkPiped(~pipe=`${repository}/.env`, ~text=`KEY=${secret}\n`, [])
+    ->expect
+    ->toEqual((
+      Some(1),
+      "yes: a value of .env is in the staged changes. Do not commit or push it; take it out first.",
+    ))
+  })
+  "is read at the root of the main worktree from a linked one"->test(() => {
+    let main = repositoryOf(None)
+    let worktree = main->linked
+    worktree->stage("config.js", `const key = "${secret}";\n`)
+    worktree
+    ->checkPiped(~pipe=`${main}/.env`, ~text=`KEY=${secret}\n`, [])
+    ->expect
+    ->toEqual((
+      Some(1),
+      `yes: a value of .env of the main worktree (${main->top}) is in the staged changes. Do not commit or push it; take it out first.`,
+    ))
   })
 })
 
@@ -182,12 +269,27 @@ let repositoryFrom = (~ignore, ~committed, ~written) => {
     repository->commit(".env.production", `SETTING=${known}-changed\n`)
     repository->answer(["--commits", "HEAD~1..HEAD"])->expect->toEqual((Some(0), "no"))
   })
-  "does not read an env file that is committed though a rule ignores it"->test(() => {
-    let repository = repositoryFrom(~ignore=".env\n.env.*\n", ~committed=[], ~written=[])
-    repository->write(".env.production", `SETTING=${known}-production\n`)
-    repository->git(["add", "-f", ".env.production"])
-    repository->git(["commit", "-q", "-m", "an env file, on purpose"])
-    repository->answer(["--tree"])->expect->toEqual((Some(0), "nothing was looked for"))
+  "says nothing of a committed env file whose folder is renamed: it is no new file"->test(() => {
+    let repository = committing(~written=[])
+    repository->git(["mv", "packages/web", "packages/site"])
+    repository->answer([])->expect->toEqual((Some(0), "nothing was looked for"))
+  })
+  // Renamed and changed, the staged file is not the one the last commit has: it is read
+  // as a new one, whole.
+  "takes a renamed env file for a new one when it was changed as well"->test(() => {
+    let repository = committing(~written=[])
+    repository->git(["mv", "packages/web", "packages/site"])
+    repository->stage(
+      "packages/site/.env.production",
+      `SETTING=${known}-web\nOTHER=${known}-other\n`,
+    )
+    repository
+    ->said([])
+    ->expect
+    ->toEqual((
+      Some(1),
+      "yes: a value of packages/site/.env.production is in the staged changes. Do not commit or push it; take it out first.",
+    ))
   })
   "says in its reason that a committed env file is not read"->test(() => {
     let repository = committing(~written=[])
@@ -196,7 +298,7 @@ let repositoryFrom = (~ignore, ~committed, ~written) => {
     ->expect
     ->toEqual((
       Some(0),
-      `nothing was looked for: there is no .env or .env.* to read in ${repository->top} (.env.example is not read, nor an env file that is committed)`,
+      `nothing was looked for: there is no .env or .env.* to read in ${repository->top} (.env.example is not read, nor what is committed of an env file that no rule ignores)`,
     ))
   })
 
@@ -225,6 +327,152 @@ let repositoryFrom = (~ignore, ~committed, ~written) => {
     )
     repository->stage("config.js", `const key = "${secret}";\n`)
     repository->answer([])->expect->toEqual((Some(1), "yes"))
+  })
+  // git add -N: in the index with nothing of its text, and in no list of files that are
+  // not tracked.
+  "reads an env file that is only marked to be added, against the rule that ignores it"->test(
+    () => {
+      let repository = repository()
+      repository->git(["add", "-N", "-f", ".env.local"])
+      repository->stage("config.js", `const key = "${secret}";\n`)
+      repository->answer([])->expect->toEqual((Some(1), "yes"))
+    },
+  )
+  "reads an env file that is only marked to be added, where no rule ignores it"->test(() => {
+    let repository = repositoryFrom(
+      ~ignore="node_modules/\n",
+      ~committed=[],
+      ~written=[(".env.local", `KEY=${secret}\n`)],
+    )
+    repository->git(["add", "-N", ".env.local"])
+    repository->stage("config.js", `const key = "${secret}";\n`)
+    repository->answer([])->expect->toEqual((Some(1), "yes"))
+  })
+  // What a commit takes is the staged version, whatever the file on disk was changed to.
+  "finds the value that was staged with a new env file and then taken out on disk"->test(() => {
+    let repository = repositoryFrom(
+      ~ignore="node_modules/\n",
+      ~committed=[],
+      ~written=[(".env.local", `KEY=${secret}\n`)],
+    )
+    repository->git(["add", ".env.local"])
+    repository->write(".env.local", `KEY=${second}\n`)
+    repository->answer([])->expect->toEqual((Some(1), "yes"))
+  })
+})
+
+// An env file that is tracked although a rule ignores it was added against the rule: a
+// mistake by definition, committed or not. It is read whole, in every mode.
+"check-secrets, an env file that is committed against the rule that ignores it"->describe(() => {
+  // The .env.local of the repository, added by force and committed past the hook.
+  let mistaken = () => {
+    let repository = repository()
+    repository->git(["add", "-f", ".env.local"])
+    repository->git(["commit", "-q", "--no-verify", "-m", "an env file, by mistake"])
+    repository
+  }
+  "is a yes for the commits that brought it in, before a push"->test(() => {
+    mistaken()
+    ->said(["--commits", "HEAD~1..HEAD"])
+    ->expect
+    ->toEqual((
+      Some(1),
+      "yes: a value of .env.local is in the 1 commit of HEAD~1..HEAD. Do not commit or push it; take it out first.",
+    ))
+  })
+  "is a yes for the tracked files"->test(() => {
+    mistaken()->answer(["--tree"])->expect->toEqual((Some(1), "yes"))
+  })
+  "is a yes for staged changes that copy its value"->test(() => {
+    let repository = mistaken()
+    repository->stage("config.js", `const key = "${secret}";\n`)
+    repository->answer([])->expect->toEqual((Some(1), "yes"))
+  })
+  "is read in the version the index has when the file is gone from disk"->test(() => {
+    let repository = mistaken()
+    `${repository}/.env.local`->NodeJs.Fs.unlinkSync
+    repository->stage("config.js", `const key = "${secret}";\n`)
+    repository->answer([])->expect->toEqual((Some(1), "yes"))
+  })
+})
+
+// Of an env file that is committed on purpose, what its committed version does not have
+// is not committed: a key filled in on disk in the place of a placeholder.
+"check-secrets, a key filled into an env file that is committed"->describe(() => {
+  // A committed .env with a placeholder, and then the key in its place on disk.
+  let filled = () => {
+    let repository = repositoryFrom(
+      ~ignore=".env*.local\n",
+      ~committed=[(".env", `SETTING=${known}\nKEY=a-placeholder-for-the-key\n`)],
+      ~written=[(".env", `SETTING=${known}\nKEY=${secret}\n`)],
+    )
+    repository->commit("config.js", "export {};\n")
+    repository
+  }
+  let advice = "Do not commit or push it; take it out first."
+  "is a yes for the commit that would take the env file as it is on disk"->test(() => {
+    let repository = filled()
+    repository->git(["add", ".env"])
+    repository
+    ->said([])
+    ->expect
+    ->toEqual((Some(1), `yes: a value of .env (its changes) is in the staged changes. ${advice}`))
+  })
+  "is a yes for another staged file that holds the key"->test(() => {
+    let repository = filled()
+    repository->stage("config.js", `export const key = "${secret}";\n`)
+    repository->answer([])->expect->toEqual((Some(1), "yes"))
+  })
+  "is a yes for a tracked file that holds the key"->test(() => {
+    let repository = filled()
+    repository->write("config.js", `export const key = "${secret}";\n`)
+    repository->answer(["--tree"])->expect->toEqual((Some(1), "yes"))
+  })
+  "is a yes when the key is staged and the file on disk has the placeholder again"->test(() => {
+    let repository = filled()
+    repository->git(["add", ".env"])
+    repository->write(".env", `SETTING=${known}\nKEY=a-placeholder-for-the-key\n`)
+    repository->answer([])->expect->toEqual((Some(1), "yes"))
+  })
+  "is not looked for with the values the committed version has"->test(() => {
+    let repository = filled()
+    repository->stage("config.js", `export const setting = "${known}";\n`)
+    repository
+    ->said([])
+    ->expect
+    ->toEqual((Some(0), "no: no value of .env (its changes) is in the staged changes"))
+  })
+  "is nothing to look for when the changes of the file hold no value of 8 characters"->test(() => {
+    let repository = filled()
+    repository->write(".env", `SETTING=${known}\nKEY=a-placeholder-for-the-key\nPORT=8080\n`)
+    repository
+    ->said([])
+    ->expect
+    ->toEqual((
+      Some(0),
+      "nothing was looked for: there is no value of 8 characters or more in .env (its changes)",
+    ))
+  })
+  // git commit -a commits the file as it is on disk, from an index of its own.
+  "stops a commit -a of the env file, as a pre-commit hook"->test(() => {
+    let repository = filled()
+    repository->hook(hooked)
+    let {status, said, commits} = repository->tryCommit(["-a"])
+    (status, said->String.includes("yes: a value of .env (its changes) is in"), commits)
+    ->expect
+    ->toEqual((Some(1), true, "2"))
+  })
+  "is read of the main worktree's committed env file from a linked worktree"->test(() => {
+    let main = filled()
+    let worktree = main->linked
+    worktree->stage("config.js", `export const key = "${secret}";\n`)
+    worktree
+    ->said([])
+    ->expect
+    ->toEqual((
+      Some(1),
+      `yes: a value of .env (its changes) of the main worktree (${main->top}) is in the staged changes. ${advice}`,
+    ))
   })
 })
 
@@ -312,7 +560,7 @@ let repositoryFrom = (~ignore, ~committed, ~written) => {
     ->expect
     ->toEqual((
       Some(0),
-      `nothing was looked for: there is no .env or .env.* to read in ${worktree->top}, nor in the main worktree ${main->top} (.env.example is not read, nor an env file that is committed)`,
+      `nothing was looked for: there is no .env or .env.* to read in ${worktree->top}, nor in the main worktree ${main->top} (.env.example is not read, nor what is committed of an env file that no rule ignores)`,
     ))
   })
   "reads a linked worktree that is in a folder of the main worktree"->test(() => {
@@ -336,6 +584,52 @@ let repositoryFrom = (~ignore, ~committed, ~written) => {
     ))
   })
 
+  // What git cannot list of the main worktree is no "no" in the linked one.
+  "exits 2 when the index of the main worktree cannot be read"->test(() => {
+    let main = main()
+    let worktree = main->linked
+    worktree->stage("config.js", `const key = "another";\n`)
+    `${main}/.git/index`->NodeJs.Fs.writeFileSync("not an index"->NodeJs.Buffer.fromString)
+    let {status, output} = worktree->check([])
+    (status, output->String.includes("no:"))->expect->toEqual((Some(2), false))
+  })
+  "exits 2 when git cannot open a folder of the main worktree"->test(() => {
+    let main = main()
+    main->write("closed/.env", `KEY=${third}\n`)
+    let worktree = main->linked
+    worktree->stage("config.js", `const key = "another";\n`)
+    `${main}/closed`->TestLib_NodeJsGaps.Fs.chmodSync(0o000)
+    let {status, output} = worktree->check([])
+    `${main}/closed`->TestLib_NodeJsGaps.Fs.chmodSync(0o755)
+    (status, output->String.includes("no:"))->expect->toEqual((Some(2), false))
+  })
+  // The git folder of a submodule is in the repository above it, and that folder is what
+  // git lists as the first worktree; the checkout of the submodule is its main worktree.
+  "reads the checkout of a submodule from a linked worktree of the submodule"->test(() => {
+    let above = folder()
+    above->git(["init", "-q", "-b", "main"])
+    above->git([
+      "-c",
+      "protocol.file.allow=always",
+      "submodule",
+      "--quiet",
+      "add",
+      repositoryOf(None),
+      "module",
+    ])
+    above->git(["commit", "-q", "-m", "with a submodule"])
+    let main = `${above}/module`
+    main->write(".env.local", `KEY=${secret}\n`)
+    let worktree = main->linked
+    worktree->stage("config.js", `const key = "${secret}";\n`)
+    worktree
+    ->said([])
+    ->expect
+    ->toEqual((
+      Some(1),
+      `yes: a value of .env.local of the main worktree (${main->top}) is in the staged changes. Do not commit or push it; take it out first.`,
+    ))
+  })
   // No main worktree to read, or none that can be found.
   "exits 2 when the main worktree cannot be found, as with a git folder kept elsewhere"->test(
     () => {
@@ -461,8 +755,10 @@ let repositoryFrom = (~ignore, ~committed, ~written) => {
     () => {
       let main = repositoryWith([(".env.production", `KEY=${secret}\n`)])
       let worktree = main->linked
+      // On purpose: the branch takes the file out of the rule that ignores it.
+      worktree->write(".gitignore", ".env\n.env.*\n!.env.example\n!.env.production\n")
       worktree->write(".env.production", `SETTING=${known}\n`)
-      worktree->git(["add", "-f", ".env.production"])
+      worktree->git(["add", ".gitignore", ".env.production"])
       worktree->git(["commit", "-q", "-m", "an env file, on purpose"])
       main->hook(hooked)
       worktree->stage("config.js", `const key = "${secret}";\n`)
@@ -516,17 +812,20 @@ let repositoryFrom = (~ignore, ~committed, ~written) => {
     ->toEqual(NothingLookedFor(CheckSecrets_Files.noneIn(worktree->top, ~main=main->top)))
   })
   // A GIT_DIR that names another repository than the one of the folder is a person's own
-  // setting: git's answer under it stands.
-  "is the folder itself when GIT_DIR names a repository the folder is not in"->testPromise(
+  // setting: git's answer under it stands, the folder itself, and not the top of the
+  // repository the folder is in.
+  "is the folder itself when GIT_DIR names another repository than the folder's own"->testPromise(
     async () => {
       let other = repositoryOf(None)
-      let outside = folder()
+      let here = repositoryOf(None)
+      here->write("packages/web/index.js", "export {};\n")
+      let below = `${here}/packages/web`
 
       (
         await CheckSecrets.answer(
-          ~cwd=outside,
+          ~cwd=below,
           ~arguments=[],
-          ~environment=environment(outside)
+          ~environment=environment(below)
           ->Dict.toArray
           ->Array.concat([("GIT_DIR", `${other}/.git`)])
           ->Dict.fromArray
@@ -534,9 +833,48 @@ let repositoryFrom = (~ignore, ~committed, ~written) => {
         )
       )
       ->expect
-      ->toEqual(NothingLookedFor(CheckSecrets_Files.noneIn(outside->NodeJsGaps.Fs.realpathSync)))
+      ->toEqual(NothingLookedFor(CheckSecrets_Files.noneIn(below->NodeJsGaps.Fs.realpathSync)))
     },
   )
+})
+
+// git itself names the variables of the environment that are tied to one repository, and
+// those that carry configuration are among them (GIT_CONFIG_COUNT with its keys and
+// values, GIT_CONFIG_PARAMETERS). The main worktree is asked without the first kind and
+// with the second: a container sets safe.directory so, without which git refuses there.
+"check-secrets, the configuration of the environment in the main worktree"->describe(() => {
+  // Here the configuration names a file of ignore rules that ignores a folder as a whole,
+  // so that the env file deep in it is not read: without the configuration it is only
+  // untracked, and read.
+  "is kept: a rule it brings is followed there"->testPromise(async () => {
+    let main = repositoryFrom(
+      ~ignore="node_modules/\n",
+      ~committed=[],
+      ~written=[("kept/deep/.env", `KEY=${secret}\n`)],
+    )
+    let rules = `${folder()}/rules`
+    rules->NodeJs.Fs.writeFileSync("kept/\n"->NodeJs.Buffer.fromString)
+    let worktree = main->linked
+    worktree->stage("config.js", `const key = "${secret}";\n`)
+
+    (
+      await CheckSecrets.answer(
+        ~cwd=worktree,
+        ~arguments=[],
+        ~environment=environment(worktree)
+        ->Dict.toArray
+        ->Array.concat([
+          ("GIT_CONFIG_COUNT", "1"),
+          ("GIT_CONFIG_KEY_0", "core.excludesFile"),
+          ("GIT_CONFIG_VALUE_0", rules),
+        ])
+        ->Dict.fromArray
+        ->Some,
+      )
+    )
+    ->expect
+    ->toEqual(NothingLookedFor(CheckSecrets_Files.noneIn(worktree->top, ~main=main->top)))
+  })
 })
 
 // The lines and the exits of 0.1.0, for the repository it was made for: the env files at

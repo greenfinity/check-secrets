@@ -174,3 +174,38 @@ let tryCommit = (worktree, args) => {
     commits: worktree->gitOutput(["rev-list", "--count", "HEAD"]),
   }
 }
+
+// A link at this name of the repository that leads nowhere: an env file that is listed
+// and cannot be read.
+let dangling = (repository, name) =>
+  TestLib_NodeJsGaps.Fs.symlinkSync(
+    ~target=`${repository}/nothing-is-here`,
+    ~path=`${repository}/${name}`,
+  )
+
+// The command run in a worktree while this text is served once on a named pipe at this
+// path, as a tool does that keeps an .env as a pipe: what the command printed, trimmed,
+// and how it ended. The writer waits for a reader; if the command never reads the pipe,
+// the writer is ended after it.
+let checkPiped = (worktree, ~pipe, ~text, args) => {
+  let result = worktree->run(
+    "sh",
+    [
+      "-c",
+      `mkfifo "$1" || exit 99
+printf '%s' "$2" > "$1" &
+writer=$!
+shift 2
+"$@"
+status=$?
+kill "$writer" 2>/dev/null
+exit "$status"`,
+      "sh",
+      pipe,
+      text,
+      NodeJs.Process.process->NodeJs.Process.execPath,
+      script,
+    ]->Array.concat(args),
+  )
+  (result.status, result.stdout->String.trim)
+}

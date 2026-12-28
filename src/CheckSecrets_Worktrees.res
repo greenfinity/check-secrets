@@ -16,7 +16,8 @@
 //     a monorepo) gets that folder named as the top. `top` asks again without GIT_DIR.
 //   - A git command about the main worktree must not run with them. `main` gives the
 //     environment without the variables git itself names as tied to one repository's
-//     place (git rev-parse --local-env-vars).
+//     place (git rev-parse --local-env-vars), but with those of them that carry
+//     configuration.
 type main = {
   // The top of the main worktree.
   root: string,
@@ -48,6 +49,23 @@ type t = {
     one->real == other->real
   }
 
+  // Whether a variable git names as tied to one repository says where that repository
+  // is. Those that carry configuration (GIT_CONFIG_COUNT, GIT_CONFIG_PARAMETERS) are in
+  // git's list too, and are kept: what a person or a container sets through them
+  // (safe.directory, for one) holds for the main worktree as for the linked one.
+  let placeOnly = name => !(name->String.startsWith("GIT_CONFIG"))
+)
+
+// What git answered when it was asked in a folder for the top of the worktree and for its
+// git folder: the top, when that git folder is this one. None when git found another
+// repository there, or did not answer with the two.
+let topOf = (answered, ~asked, ~gitDir) =>
+  switch answered {
+  | [top, found] if found->from(asked)->same(gitDir) => Some(top)
+  | _ => None
+  }
+
+%%private(
   // The top of the worktree of this folder. git is asked as the check's environment has
   // it. When that names the git folder and no worktree, the answer is the folder itself,
   // wherever it is in the worktree: then git is asked once more without GIT_DIR, to find
@@ -63,14 +81,15 @@ type t = {
       let variables = environment->CheckSecrets_Git.variables
       switch (variables->Dict.get("GIT_DIR"), variables->Dict.get("GIT_WORK_TREE")) {
       | (Some(gitDir), None) =>
-        switch CheckSecrets_Git.output(
+        CheckSecrets_Git.output(
           cwd,
           ["rev-parse", "--show-toplevel", "--git-dir"],
           ~environment=environment->CheckSecrets_Git.without(["GIT_DIR"]),
-        )->Result.map(lines) {
-        | Ok([found, foundGitDir]) if foundGitDir->from(cwd)->same(gitDir->from(cwd)) => found
-        | _ => given
-        }
+        )
+        ->Result.mapOr(None, answered =>
+          answered->lines->topOf(~asked=cwd, ~gitDir=gitDir->from(cwd))
+        )
+        ->Option.getOr(given)
       | _ => given
       }
     })
@@ -106,10 +125,12 @@ type t = {
       }
     })
 
-  // The main worktree of a linked one, with the environment git runs with there. It is
-  // the main worktree only when git, asked in that folder, names it as the top of a
-  // worktree whose git folder is the repository's own. Anything else is an Error: where
-  // the env files are is then not known, and that is no "no".
+  // The main worktree of a linked one, with the environment git runs with there. git is
+  // asked in the folder its list names, and the top it answers with is the main worktree
+  // when the git folder it finds there is the repository's own. That top need not be the
+  // folder itself: of a submodule the list names the git folder, which is in the
+  // repository above it, and git knows the worktree from there. Anything else is an
+  // Error: where the env files are is then not known, and that is no "no".
   let mainOf = (root, commonDir, ~environment) =>
     switch root->listedMain(~environment) {
     | Error(reason) => Error(reason)
@@ -121,16 +142,19 @@ type t = {
       switch CheckSecrets_Git.output(root, ["rev-parse", "--local-env-vars"], ~environment) {
       | Error(reason) => Error(reason)
       | Ok(names) =>
-        let environment = environment->CheckSecrets_Git.without(names->lines)
+        let environment =
+          environment->CheckSecrets_Git.without(names->lines->Array.filter(placeOnly))
         switch CheckSecrets_Git.output(
           path,
           ["rev-parse", "--show-toplevel", "--git-dir"],
           ~environment,
-        )->Result.map(lines) {
-        | Ok([found, gitDir]) if found->same(path) && gitDir->from(path)->same(commonDir) =>
-          Ok(Some({root: found, environment}))
-        | Ok(_) => notFound("it is not the top of a worktree of this repository")
+        ) {
         | Error(reason) => notFound(reason)
+        | Ok(answered) =>
+          switch answered->lines->topOf(~asked=path, ~gitDir=commonDir) {
+          | Some(root) => Ok(Some({root, environment}))
+          | None => notFound("git finds another repository there")
+          }
         }
       }
     }

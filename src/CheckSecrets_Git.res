@@ -28,20 +28,57 @@ let without = (environment, names): environment =>
   let firstLine = text => text->String.trim->String.split("\n")->Array.get(0)->Option.getOr("")
 )
 
+// How a git command ended: its status, None when it did not start or a signal ended it,
+// and what it wrote.
+type ran = {status: option<int>, stdout: string, stderr: string}
+
+%%private(
+  let run = (cwd, args, ~environment: environment, ~input=?) => {
+    let result = NodeJsGaps.ChildProcess.spawnSync(
+      "git",
+      args,
+      {
+        cwd,
+        maxBuffer: 1 << 30,
+        env: ?environment,
+        input: ?(input->Option.map(text => text->NodeJs.Buffer.fromString)),
+      },
+    )
+    let text = buffer =>
+      buffer->Nullable.toOption->Option.mapOr("", buffer => buffer->NodeJs.Buffer.toString)
+    {
+      status: result.error->Nullable.toOption->Option.isSome
+        ? None
+        : result.status->Nullable.toOption,
+      stdout: result.stdout->text,
+      stderr: result.stderr->text,
+    }
+  }
+
+  let failed = (args, {stderr}) => Error(
+    `git ${args->command} failed${stderr == "" ? "" : `: ${stderr->firstLine}`}`,
+  )
+)
+
 // The output of a git command that must succeed.
 let output = (cwd, args, ~environment: environment) => {
-  let result = NodeJsGaps.ChildProcess.spawnSync(
-    "git",
-    args,
-    {cwd, maxBuffer: 1 << 30, env: ?environment},
-  )
-  let text = buffer =>
-    buffer->Nullable.toOption->Option.mapOr("", buffer => buffer->NodeJs.Buffer.toString)
-  if result.error->Nullable.toOption->Option.isSome || result.status->Nullable.toOption != Some(0) {
-    let stderr = result.stderr->text
-    Error(`git ${args->command} failed${stderr == "" ? "" : `: ${stderr->firstLine}`}`)
-  } else {
-    Ok(result.stdout->text)
+  let ran = run(cwd, args, ~environment)
+  ran.status == Some(0) ? Ok(ran.stdout) : args->failed(ran)
+}
+
+// The output of a git command that lists files, and has to list all of them. git ends
+// such a command with 0 and a warning when it could not open a folder or read a file of
+// ignore rules: what it then lists is not all there is. So a word on its standard error
+// is an Error here, like a failure. `input` is what the command reads; `accepted` are the
+// statuses that are no failure of this command, 0 when nothing else is said.
+let whole = (cwd, args, ~environment: environment, ~input=?, ~accepted=[0]) => {
+  let ran = run(cwd, args, ~environment, ~input?)
+  switch ran.status {
+  | Some(status) if accepted->Array.includes(status) =>
+    ran.stderr->String.trim == ""
+      ? Ok(ran.stdout)
+      : Error(`git ${args->command} could not list everything: ${ran.stderr->firstLine}`)
+  | _ => args->failed(ran)
   }
 }
 

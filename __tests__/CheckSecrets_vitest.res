@@ -252,8 +252,8 @@ let feed = (text, search: CheckSecrets_Searcher.t) => search.feed(text->NodeJs.B
   })
   "exits 2 when one of the files cannot be read, though another can"->test(() => {
     let repository = [(".env.local", `KEY=${secret}\n`)]->staged("another")
-    // A folder in the file's place.
-    `${repository}/.env.test.local`->NodeJs.Fs.mkdirSync
+    // A link that leads nowhere in the file's place.
+    repository->dangling(".env.test.local")
     let {status, output} = repository->check([])
     (status, output->String.includes("no:"))->expect->toEqual((Some(2), false))
   })
@@ -391,8 +391,8 @@ let feed = (text, search: CheckSecrets_Searcher.t) => search.feed(text->NodeJs.B
   })
   "exits 2 when .env.local cannot be read"->test(() => {
     let repository = repositoryOf(None)
-    // A folder in the file's place.
-    `${repository}/.env.local`->NodeJs.Fs.mkdirSync
+    // A link that leads nowhere in the file's place.
+    repository->dangling(".env.local")
     let {status, output} = repository->check([])
     (status, output->String.includes("no:"))->expect->toEqual((Some(2), false))
   })

@@ -1,71 +1,155 @@
-// Which files hold the secrets check-secrets looks for. The rule is in this module and
-// nowhere else in the check: the test of a file's name, what git is asked for the files of
-// a worktree, and the words an answer names the rule and the files with. Its cases are in
-// CheckSecrets_Files_vitest.res; those that need a repository, in
-// CheckSecrets_Where_vitest.res.
+// Which files hold the secrets check-secrets looks for, and how much of each. The rule is
+// in this module and nowhere else in the check: the test of a file's name, what is read of
+// a file by what git says of it, and the words an answer names the rule and the files
+// with. Nothing here asks git or reads a file: CheckSecrets_Listing does, and hands what
+// it was told to `planned`. The cases are in CheckSecrets_Files_vitest.res; those that
+// need a repository, in CheckSecrets_Where_vitest.res.
 //
-// The rule: the env files of a worktree, .env and every .env.* (.env.local,
-// .env.development, .env.test.local, …), in its top folder and in every folder below it,
-// that are not committed. That is an env file git ignores, which is where a repository
-// keeps its secrets; and also one that is only untracked, or staged for its first commit:
-// an env file on its way into a commit is the very thing the check is there for. An env
-// file that is committed (.env.development, .env.production, .env.test of a repository
-// that commits them on purpose) is not read: its values are no secrets, and they are in
-// the tracked files by definition. Nor is .env.example read, committed or not.
+// The rule. The env files of a worktree are .env and every .env.* (.env.local,
+// .env.development, .env.test.local, …), in its top folder and in every folder below it;
+// .env.example is never one of them. Of each, what is not committed on purpose is read:
+//   - A file that is not committed is read whole: one git ignores, which is where a
+//     repository keeps its secrets; one that is only untracked; one that is staged for its
+//     first commit. An env file on its way into a commit is the very thing to stop.
+//   - A file that is tracked although a rule ignores it is read whole too, committed or
+//     not: it was added against the rule, which is a mistake by definition.
+//   - A file that is committed and that no rule ignores (.env.development,
+//     .env.production, .env.test of a repository that commits them on purpose) holds no
+//     secret as it is committed: those values are in the tracked files by definition. Of
+//     it only the values are read that its committed version does not have: a key that was
+//     filled in on disk, or staged, in the place of a placeholder.
 //
-// A folder that git ignores as a whole (node_modules, the output of a build) is not
-// looked into: git names it once and does not walk through it, and neither does the
-// check. What is in it was installed or built, a copy of a committed env file among it.
+// A folder that git ignores as a whole (node_modules, the output of a build) is named by
+// git once and not walked through. The env files directly in it are read; what is deeper
+// in it is not looked for: it was installed or built, a copy of a committed env file
+// among it.
 let isSecretsFile = name =>
   name == ".env" || (name->String.startsWith(".env.") && name != ".env.example")
 
-// What git is asked for the files of a worktree that are not committed: three lists of
-// paths from its top, each ended by a NUL. None of them walks through a folder that is
-// ignored as a whole, so they cost as much in a repository with a large node_modules as in
-// one without.
-%%private(
-  let listings = [
-    // Not tracked, and ignored. --directory: a folder ignored as a whole is named once,
-    // with a `/` after it, and not walked through.
-    ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"],
-    // Not tracked, and not ignored either: nothing keeps it out of the next `git add`.
-    ["ls-files", "-z", "--others", "--exclude-standard"],
-    // Staged, and in no commit yet.
-    ["diff", "--cached", "--name-only", "--diff-filter=A", "--no-renames", "-z"],
-  ]
-
-  // A folder is named with a `/` after it. One that has the name of an env file stays in
-  // the list as that file: it cannot be read, and the check says so, as it does for any
-  // env file it cannot read.
-  let withoutSlash = path =>
-    path->String.endsWith("/") ? path->String.slice(~start=0, ~end=-1) : path
-)
-
 // The secrets files among the paths git names, each once, in the order they are read and
-// named.
+// named. git names a folder with a `/` after it: a folder is no env file, whatever its
+// name (a Python virtualenv called .env).
 let among = paths =>
   paths
-  ->Array.map(withoutSlash)
-  ->Array.filter(path => path->NodeJs.Path.basename->isSecretsFile)
+  ->Array.filter(path => !(path->String.endsWith("/")) && path->NodeJs.Path.basename->isSecretsFile)
   ->Set.fromArray
   ->Set.toArray
   ->Array.toSorted(String.compare)
 
-// The secrets files of the worktree with this top, by their paths from it. An Error when
-// git could not list them: then nothing is known of them, and that is no "no".
-let notCommitted = (root, ~environment) =>
-  listings
-  ->Array.reduce(Ok([]), (paths, args) =>
-    paths->Result.flatMap(paths =>
-      CheckSecrets_Git.output(root, args, ~environment)->Result.map(
-        listed => paths->Array.concat(listed->String.split("\u0000")),
-      )
-    )
-  )
-  ->Result.map(among)
+// What the staged changes do to a path, of what `git diff --cached --name-status` says.
+type staged =
+  // In the index and in no commit: staged for its first commit.
+  | Added(string)
+  // The file the last commit has at `from`, byte for byte, under a new name.
+  | Renamed({from: string, path: string})
+  // In the index in more than one version: a merge that is not finished.
+  | Unmerged(string)
+  // Changed, or of another type than in the last commit.
+  | Changed(string)
 
-// The secrets files found in one worktree: its top, their paths from it, and whether it
-// is the main worktree of the linked one the check runs in.
+// The staged changes of git's own list, the form with a NUL after each field: a status,
+// then one path, or two after a rename. A deleted path is none: it is in the index no
+// more.
+let stagedOf = text => {
+  let fields = text->String.split("\u0000")
+  let rec from = (index, found) =>
+    switch (fields->Array.get(index), fields->Array.get(index + 1), fields->Array.get(index + 2)) {
+    | (Some(status), Some(from_), Some(path)) if status->String.startsWith("R") =>
+      from(index + 3, found->Array.concat([Renamed({from: from_, path})]))
+    | (Some("A"), Some(path), _) => from(index + 2, found->Array.concat([Added(path)]))
+    | (Some("U"), Some(path), _) => from(index + 2, found->Array.concat([Unmerged(path)]))
+    | (Some("D"), Some(_), _) => from(index + 2, found)
+    | (Some(status), Some(path), _) if status != "" =>
+      from(index + 2, found->Array.concat([Changed(path)]))
+    | _ => found
+    }
+  from(0, [])
+}
+
+// What git and the folders say of the files of one worktree (CheckSecrets_Listing), by
+// paths from its top.
+type listed = {
+  // Not tracked, and ignored: files, and with a `/` after them the folders that are
+  // ignored as a whole.
+  ignored: array<string>,
+  // Not tracked, and not ignored either.
+  untracked: array<string>,
+  // Directly in a folder that is ignored as a whole.
+  inIgnoredFolders: array<string>,
+  // In the top folder, and neither a file nor a folder nor a link: a named pipe, which
+  // git does not list.
+  special: array<string>,
+  // In the index.
+  tracked: array<string>,
+  // In the index although a rule ignores them.
+  trackedThoughIgnored: array<string>,
+  // What the staged changes do to the paths of the index.
+  staged: array<staged>,
+  // In the index, and on disk not as the index has them.
+  changedOnDisk: array<string>,
+}
+
+// How much of an env file is read.
+type read =
+  // Every value of it.
+  | Whole
+  // The values that the file the last commit has at this path does not have.
+  | NotCommitted({committedAt: string})
+
+// An env file to read: its path from the top of its worktree; whether git tracks it, and
+// so has a version of its own beside the one on disk; in a merge that is not finished it
+// has more than one, and none is read as the staged one.
+type file = {path: string, tracked: bool, unmerged: bool, read: read}
+
+// The env files to read of what was listed, in the order they are read and named. A
+// tracked env file that is committed, not ignored by a rule and not changed is not among
+// them: nothing of it is read.
+let planned = (listed: listed) => {
+  let tracked = listed.tracked->among
+  let untracked =
+    [listed.ignored, listed.untracked, listed.inIgnoredFolders, listed.special]
+    ->Array.flat
+    ->among
+    ->Array.filter(path => !(tracked->Array.includes(path)))
+    ->Array.map(path => {path, tracked: false, unmerged: false, read: Whole})
+  let stagedAs = path =>
+    listed.staged->Array.find(staged =>
+      switch staged {
+      | Added(staged) | Unmerged(staged) | Changed(staged) | Renamed({path: staged}) =>
+        staged == path
+      }
+    )
+  untracked
+  ->Array.concat(
+    tracked->Array.filterMap(path => {
+      let staged = path->stagedAs
+      let file = read => Some({
+        path,
+        tracked: true,
+        unmerged: switch staged {
+        | Some(Unmerged(_)) => true
+        | _ => false
+        },
+        read,
+      })
+      switch staged {
+      | _ if listed.trackedThoughIgnored->Array.includes(path) => file(Whole)
+      | Some(Added(_)) => file(Whole)
+      | Some(Renamed({from})) => file(NotCommitted({committedAt: from}))
+      | Some(Unmerged(_)) | Some(Changed(_)) => file(NotCommitted({committedAt: path}))
+      | None =>
+        listed.changedOnDisk->Array.includes(path) ? file(NotCommitted({committedAt: path})) : None
+      }
+    }),
+  )
+  ->Array.toSorted((one, other) => String.compare(one.path, other.path))
+}
+
+// How an answer names an env file of which only what is not committed was read.
+let changesOf = path => `${path} (its changes)`
+
+// The secrets files read in one worktree: its top, their names as an answer gives them,
+// and whether it is the main worktree of the linked one the check runs in.
 type found = {root: string, paths: array<string>, ofMain: bool}
 
 // How an answer names the files it read: by their paths from the top of their worktree.
@@ -86,4 +170,4 @@ let named = found => {
 let noneIn = (root, ~main=?) =>
   `there is no .env or .env.* to read in ${root}${main->Option.mapOr("", main =>
       `, nor in the main worktree ${main}`
-    )} (.env.example is not read, nor an env file that is committed)`
+    )} (.env.example is not read, nor what is committed of an env file that no rule ignores)`

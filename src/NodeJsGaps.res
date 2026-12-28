@@ -31,8 +31,13 @@ module ChildProcess = {
   // A command run to its end. rescript-nodejs' options have no maxBuffer, and its result
   // says that the status and the outputs are always there: for a command that did not
   // start Node gives null for all three, and sets `error`. Without `env` the command has
-  // the environment of this process.
-  type spawnSyncOptions = {cwd: string, maxBuffer: int, env?: dict<string>}
+  // the environment of this process; `input` is what it reads on its standard input.
+  type spawnSyncOptions = {
+    cwd: string,
+    maxBuffer: int,
+    env?: dict<string>,
+    input?: NodeJs.Buffer.t,
+  }
   type spawnSyncResult = {
     status: Nullable.t<int>,
     stdout: Nullable.t<NodeJs.Buffer.t>,
