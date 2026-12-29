@@ -164,32 +164,73 @@ let found = places =>
   }
 )
 
+// How much of a tracked file is looked through at a time for where the values are.
+let span = 1 << 16
+
 // The places of the values in a tracked file as it is on disk: its lines, counted from 1,
 // each once for a group of values. A value of several lines is at the line it starts in.
-let inFile = (places, ~path, bytes) =>
-  switch bytes->matchesIn(places.needles) {
-  | [] => ()
-  | matches =>
+// The file is gone through a stretch at a time, so that what is kept at once does not
+// grow with the file: of each value where it comes next, and the places of one stretch.
+let inFile = (places, ~path, bytes) => {
+  let size = bytes->NodeJs.Buffer.length
+  // Where each value comes next, from where the file was gone through to: -1 for one
+  // that does not come again.
+  let ahead = places.needles->Array.map(((needle, _)) => bytes->NodeJs.Buffer.indexOfBuffer(needle))
+  let more = () => ahead->Array.some(at => at >= 0)
+  if more() {
     let line = ref(1)
     let position = ref(0)
     // The line each group was taken down at last.
     let taken = Array.make(~length=places.entries->Array.length, 0)
-    matches->Array.forEach(((at, group)) => {
-      let rec count = () =>
-        switch bytes->NodeJs.Buffer.indexOfIntFrom(lineEnd, ~offset=position.contents) {
-        | ended if ended >= 0 && ended < at =>
-          line := line.contents + 1
-          position := ended + 1
-          count()
-        | _ => ()
+    let rec stretch = start =>
+      if start < size && more() {
+        // To the end of a line.
+        let end_ = switch bytes->NodeJs.Buffer.indexOfIntFrom(
+          lineEnd,
+          ~offset=Math.Int.min(start + span, size),
+        ) {
+        | -1 => size
+        | at => at + 1
         }
-      count()
-      if taken->Array.get(group) != Some(line.contents) {
-        taken->Array.set(group, line.contents)
-        places->add(group, {from: Disk, path: Some(path), spot: Line(line.contents)})
+        let matches = []
+        places.needles->Array.forEachWithIndex(((needle, group), index) => {
+          // A value is taken once in a line: a place is a line.
+          let rec from = at =>
+            if at >= 0 && at < end_ {
+              matches->Array.push((at, group))
+              from(
+                switch bytes->NodeJs.Buffer.indexOfIntFrom(lineEnd, ~offset=at) {
+                | -1 => -1
+                | ended => bytes->NodeJs.Buffer.indexOfBufferFrom(needle, ~offset=ended + 1)
+                },
+              )
+            } else {
+              ahead->Array.set(index, at)
+            }
+          from(ahead->Array.get(index)->Option.getOr(-1))
+        })
+        matches
+        ->Array.toSorted(((one, _), (other, _)) => Int.compare(one, other))
+        ->Array.forEach(((at, group)) => {
+          let rec count = () =>
+            switch bytes->NodeJs.Buffer.indexOfIntFrom(lineEnd, ~offset=position.contents) {
+            | ended if ended >= 0 && ended < at =>
+              line := line.contents + 1
+              position := ended + 1
+              count()
+            | _ => ()
+            }
+          count()
+          if taken->Array.get(group) != Some(line.contents) {
+            taken->Array.set(group, line.contents)
+            places->add(group, {from: Disk, path: Some(path), spot: Line(line.contents)})
+          }
+        })
+        stretch(end_)
       }
-    })
+    stretch(0)
   }
+}
 
 // The places of the values in every tracked file as it is on disk.
 let inTree = (places, root, ~environment) => {

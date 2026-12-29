@@ -164,12 +164,11 @@ let blobs = (cwd, names, ~environment: environment) =>
 // path in the tree of a commit. All of them are asked of one git (cat-file
 // --batch-check). False for a name at which git has no file: nothing, a folder, a
 // submodule, what is inside a submodule. An Error when git failed, or did not answer
-// every name: a name with a line end in it is read as two, and no such name is asked.
+// once for every name: git reads a name to the end of its line, so a name with a line end
+// in it is two names to git, and every answer after it would be taken for another name's.
 let files = (cwd, names, ~environment: environment) =>
   if names == [] {
     Ok([])
-  } else if names->Array.some(name => name->String.includes("\n")) {
-    Error("a name with a line end in it is not asked of git")
   } else {
     let args = ["cat-file", "--batch-check"]
     let ran = run(

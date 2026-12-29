@@ -105,10 +105,13 @@ afterAll(cleanUp)
     repository->git(["init", "-q", "-b", "main"])
     repository->files(["HEAD:README.md"])->expect->toEqual(Ok([false]))
   })
-  // git reads a name to the end of its line.
-  "is an Error for a name with a line end in it, and git is not asked"->test(() => {
-    repository()->files(["HEAD:README.md", "HEAD:two\nlines"])->Result.isError->expect->toBe(true)
-  })
+  // git reads a name to the end of its line: of a name with a line end in it git answers
+  // twice, and no answer after it is that of the name it would be taken for.
+  "is an Error for a name with a line end in it: git answers for more names than were asked"->test(
+    () => {
+      repository()->files(["HEAD:README.md", "HEAD:two\nlines"])->Result.isError->expect->toBe(true)
+    },
+  )
   "is an Error outside a repository"->test(() => {
     folder()->files(["HEAD:README.md"])->Result.isError->expect->toBe(true)
   })

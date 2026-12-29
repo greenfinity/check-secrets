@@ -723,3 +723,57 @@ let feed = (text, search: CheckSecrets_Searcher.t) => search.feed(text->NodeJs.B
     ->toEqual((2, "usage: check-secrets [--tree | --commits <range>]"))
   })
 })
+
+// The two guards of the status of a "yes", each by itself: a process of node that loads
+// the compiled check, calls one of them, and does what the guard is there for. The cases
+// of the command above show the two together, where one stands in for the other.
+"check-secrets, what keeps the status of a yes, each guard by itself"->describe(() => {
+  // How a process of node ended that ran this code, and what it wrote as errors.
+  let ended = code => {
+    let result =
+      root->run(
+        NodeJs.Process.process->NodeJs.Process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `const check = await import(${JSON.stringifyAny(
+              `${root}/src/CheckSecrets.res.mjs`,
+            )->Option.getOr("")});\n${code}`,
+        ],
+      )
+    (result.status, result.stderr)
+  }
+  // An output that tells of an error nobody takes ends the process, with a trace.
+  "an error of the output ends nothing once it is taken"->test(() => {
+    ended(`check.writeWhateverBecomesOfIt();
+process.stdout.emit("error", new Error("made up"));
+process.stderr.emit("error", new Error("made up"));
+process.exitCode = 7;`)
+    ->expect
+    ->toEqual((Some(7), ""))
+  })
+  "the same error ends the process where it is not taken"->test(() => {
+    let (status, said) = ended(`process.stdout.emit("error", new Error("made up"));
+process.exitCode = 7;`)
+    (status, said->String.includes("made up"))->expect->toEqual((Some(1), true))
+  })
+  "what is thrown and not caught ends the process with the status of the answer, and no word"->test(
+    () => {
+      ended(
+        `check.endAs(${CheckSecrets.yes->Int.toString});
+setTimeout(() => { throw new Error("made up"); }, 0);`,
+      )
+      ->expect
+      ->toEqual((Some(CheckSecrets.yes), ""))
+    },
+  )
+  // Node ends a process that waits for what never comes with a status of its own, 13.
+  "a process with nothing left to do ends with the status of the answer"->test(() => {
+    ended(
+      `check.endAs(${CheckSecrets.yes->Int.toString});
+await new Promise(() => {});`,
+    )
+    ->expect
+    ->toEqual((Some(CheckSecrets.yes), ""))
+  })
+})

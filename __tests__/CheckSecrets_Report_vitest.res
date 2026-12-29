@@ -594,27 +594,29 @@ let first = (files, {what}) => `yes: a value of ${files} is in ${what}. ${advice
       [
         `yes: a value of .env.local is in the staged changes. ${advice}`,
         "  the value of KEY in .env.local:",
-        "    staged: a file whose name is not shown: it is not committed already, and the value of UPLOADS in .env.local is in it, line 1",
+        "    staged: a file whose name is not shown: it is not committed already, and has 8 characters or more in common with the value of UPLOADS in .env.local, line 1",
         "  the value of UPLOADS in .env.local:",
         "    staged: the name of a file, which is not shown",
       ],
     ))
   })
-  "the name of a file the staged changes bring in, when no value is in it"->test(() => {
-    let repository = repositoryOf(Some(`KEY=${secret}\nUPLOADS=made-up/uploads\n`))
-    repository->stage("made-up/other/new.txt", `${secret}\n`)
-    repository
-    ->told([])
-    ->expect
-    ->toEqual((
-      Some(1),
-      [
-        `yes: a value of .env.local is in the staged changes. ${advice}`,
-        "  the value of KEY in .env.local:",
-        "    staged: made-up/other/new.txt, line 1",
-      ],
-    ))
-  })
+  "the name of a file the staged changes bring in, when it has nothing in common with a value"->test(
+    () => {
+      let repository = repositoryOf(Some(`KEY=${secret}\nUPLOADS=made-up/uploads\n`))
+      repository->stage("other/new.txt", `${secret}\n`)
+      repository
+      ->told([])
+      ->expect
+      ->toEqual((
+        Some(1),
+        [
+          `yes: a value of .env.local is in the staged changes. ${advice}`,
+          "  the value of KEY in .env.local:",
+          "    staged: other/new.txt, line 1",
+        ],
+      ))
+    },
+  )
 })
 
 // A file named after a value: the name is the value but for a folder and an ending, and
@@ -626,7 +628,7 @@ let first = (files, {what}) => `yes: a value of ${files} is in ${what}. ${advice
 "check-secrets, a file named after a value"->describe(() => {
   let name = `keys/${secret}.txt`
   let values = () => repositoryOf(Some(`KEY=${secret}\nOTHER=${second}\n`))
-  let unnamed = "a file whose name is not shown: it is not committed already, and the value of KEY in .env.local is in it, line 1"
+  let unnamed = "a file whose name is not shown: it is not committed already, and has 8 characters or more in common with the value of KEY in .env.local, line 1"
   "is shown by its name when it is committed: the name is in the repository already"->test(() => {
     let repository = values()
     repository->commitAll([(name, `${second}\n`)])
@@ -883,7 +885,7 @@ let shown = (repository, args, text) => {
 "check-secrets, a name that is not committed already, however git shows the file"->describe(() => {
   let values = () => repositoryOf(Some(`KEY=${secret}\nOTHER=${second}\n`))
   let name = `d-${secret}/notes.txt`
-  let unnamed = "a file whose name is not shown: it is not committed already, and the value of KEY in .env.local is in it"
+  let unnamed = "a file whose name is not shown: it is not committed already, and has 8 characters or more in common with the value of KEY in .env.local"
   // git writes no line with the name of a file that comes in empty but the first.
   "an empty file that a commit of the range brought in, and a later one filled"->test(() => {
     let repository = values()
@@ -975,7 +977,7 @@ let shown = (repository, args, text) => {
       [
         `yes: a value of .env.local is in the staged changes. ${advice}`,
         "  the value of KEY in .env.local:",
-        "    staged: a file whose name is not shown: it is not committed already, and a part of it is in the value of FILE in .env.local, line 1",
+        "    staged: a file whose name is not shown: it is not committed already, and has 8 characters or more in common with the value of FILE in .env.local, line 1",
       ],
       false,
     ))
@@ -1317,6 +1319,165 @@ let shown = (repository, args, text) => {
   })
 })
 
+// A name can give a piece of a longer value away: the password in an address, as the name
+// of a file or in the name of a variable. In common is a run of 8 characters, wherever
+// it stands in the name and in the value.
+"check-secrets, a name that holds a piece of a longer value"->describe(() => {
+  let password = "Kq7ZpWx93LmTv"
+  let values = () =>
+    repositoryOf(
+      Some(
+        `DATABASE_URL=postgres://app:${password}@db.example.invalid/x\nOTHER=${second}\nPW_${password}=${third}\n`,
+      ),
+    )
+  "is not shown: a new file named after the piece, a new folder, a variable"->test(() => {
+    let repository = values()
+    repository->stage(`${password}.txt`, `${second}\n`)
+    repository->stage(`dump-${password}/x`, `${second}\n`)
+    repository->stage("config.js", `${third}\n`)
+    let unnamed = "a file whose name is not shown: it is not committed already, and has 8 characters or more in common with the value of DATABASE_URL in .env.local"
+    repository
+    ->shown([], password)
+    ->expect
+    ->toEqual((
+      Some(1),
+      [
+        `yes: a value of .env.local is in the staged changes. ${advice}`,
+        "  the value of OTHER in .env.local:",
+        `    staged: ${unnamed}, line 1`,
+        `    staged: ${unnamed}, line 1`,
+        "  the value of line 3 in .env.local:",
+        "    staged: config.js, line 1",
+      ],
+      false,
+    ))
+  })
+  // 8 characters is the length from which a value is looked for: a shorter name has
+  // nothing in common with any value, though all of it stands in one.
+  "is shown when the piece is shorter than a value can be: a new file called api"->test(() => {
+    let repository = repositoryOf(Some(`URL=https://api.example.invalid/x\nOTHER=${second}\n`))
+    repository->stage("api", `${second}\n`)
+    repository
+    ->told([])
+    ->expect
+    ->toEqual((
+      Some(1),
+      [
+        `yes: a value of .env.local is in the staged changes. ${advice}`,
+        "  the value of OTHER in .env.local:",
+        "    staged: api, line 1",
+      ],
+    ))
+  })
+})
+
+// A name with a line end in it cannot be asked of git, and is not: the other names of
+// the same run are.
+"check-secrets, a name git cannot be asked for, beside one it can"->describe(() => {
+  "is not shown, and the name that is committed is"->test(() => {
+    let repository = repositoryOf(Some(`KEY=${secret}\nUPLOADS=made-up/uploads\n`))
+    repository->commitAll([
+      ("made-up/uploads/list.txt", `${secret}\n`),
+      ("made-up/uploads/two\nlines.txt", `${secret}\n`),
+    ])
+    repository
+    ->told(["--tree"])
+    ->expect
+    ->toEqual((
+      Some(1),
+      [
+        `yes: a value of .env.local is in the tracked files and the staged changes. ${advice}`,
+        "  the value of KEY in .env.local:",
+        "    made-up/uploads/list.txt, line 1",
+        "    a file whose name is not shown: it is not committed already, and has 8 characters or more in common with the value of UPLOADS in .env.local, line 1",
+      ],
+    ))
+  })
+})
+
+// The line a value is told by is the line that has it.
+"check-secrets, the line a value of an env file is told by"->describe(() => {
+  "is its own, where a later line inside a value of several lines sets the same name"->test(() => {
+    let repository = repositoryOf(
+      Some(`KEY=old-value-0001\nOTHER="start\nKEY=inner-value-2\nend"\n`),
+    )
+    repository->stage("a.txt", "old-value-0001\ninner-value-2\n")
+    repository
+    ->told([])
+    ->expect
+    ->toEqual((
+      Some(1),
+      [
+        `yes: a value of .env.local is in the staged changes. ${advice}`,
+        "  the value of line 1 in .env.local:",
+        "    staged: a.txt, line 1",
+        "  the value of line 3 in .env.local:",
+        "    staged: a.txt, line 2",
+      ],
+    ))
+  })
+  "is there for names with a lone carriage return in them, each value by its own line"->test(() => {
+    let repository = repositoryOf(Some(`A\rB=${secret}\nC\rD=${second}\n`))
+    repository->stage("a.txt", `${secret}\n${second}\n`)
+    repository
+    ->told([])
+    ->expect
+    ->toEqual((
+      Some(1),
+      [
+        `yes: a value of .env.local is in the staged changes. ${advice}`,
+        "  the value of line 1 in .env.local:",
+        "    staged: a.txt, line 1",
+        "  the value of line 2 in .env.local:",
+        "    staged: a.txt, line 2",
+      ],
+    ))
+  })
+  "is there for the first variable of a file that begins with a byte order mark"->test(() => {
+    let repository = repositoryOf(Some(`\uFEFFKEY=${secret}\nOTHER=${second}\n`))
+    repository->stage("a.txt", `${secret}\n${second}\n`)
+    repository
+    ->told([])
+    ->expect
+    ->toEqual((
+      Some(1),
+      [
+        `yes: a value of .env.local is in the staged changes. ${advice}`,
+        "  the value of line 1 in .env.local:",
+        "    staged: a.txt, line 1",
+        "  the value of line 2 in .env.local:",
+        "    staged: a.txt, line 2",
+      ],
+    ))
+  })
+})
+
+// What the second look keeps does not grow with what it reads, of the tracked files
+// either: a file with a great many lines that hold a value is counted, in a process
+// that has little memory.
+"check-secrets, a tracked file with a great many lines that hold a value"->describe(() => {
+  "is counted with --tree by a process that could not keep its places, and ends as a yes"->test(
+    () => {
+      let repository = repository()
+      let lines = 1500000
+      repository->commitAll([("many.txt", `${secret}\n`->String.repeat(lines))])
+      let {status, stdout, stderr} =
+        repository->checkIn(["--tree"], ~more=[("NODE_OPTIONS", "--max-old-space-size=64")])
+      (status, stdout->String.trim->String.split("\n")->Array.slice(~start=1), stderr)
+      ->expect
+      ->toEqual((
+        Some(1),
+        [
+          "  the value of KEY in .env.local:",
+          "    many.txt, lines 1, 2, 3, 4, 5, 6, 7, 8, 9, 10",
+          `    and ${(lines - 10)->Int.toString} more`,
+        ],
+        "",
+      ))
+    },
+  )
+})
+
 // The lines themselves, of places that are given here: CheckSecrets_Report without a
 // process.
 "check-secrets, the lines below a yes"->describe(() => {
@@ -1538,15 +1699,26 @@ let shown = (repository, args, text) => {
     ->expect
     ->toEqual([
       heading,
-      "    a file whose name is not shown: it is not committed already, and the value of KEY in .env.local is in it, line 1",
+      "    a file whose name is not shown: it is not committed already, and has 8 characters or more in common with the value of KEY in .env.local, line 1",
     ])
   })
-  "nor the name of a file that is in a value, or has a part of 8 characters that is"->test(() => {
+  // In common: a run of 8 characters or more, anywhere in the name and in the value.
+  "nor the name of a file that has a run of 8 characters in common with a value"->test(() => {
     let targets =
       [
         (".env.local", [variable("FILE", "/srv/made-up/client-list/2026.csv")], []),
       ]->CheckSecrets_Report.targetsOf
-    ["2026.csv", "client-list/new.txt", "made-up/client-list/2026.csv", "list/2026.txt"]
+    [
+      // The whole name is in the value, a part of it between two `/` is, the value's end
+      // is in the name, and 8 characters from the middle of both.
+      "2026.csv",
+      "client-list/new.txt",
+      "x/made-up/client-list/2026.csv.gz",
+      "a-lient-li-b.txt",
+      // 7 characters in common, and a name of 3.
+      "x-2026.cs-y",
+      "api",
+    ]
     ->Array.map(
       path =>
         targets
@@ -1555,8 +1727,55 @@ let shown = (repository, args, text) => {
         ->Option.map(line => line->String.includes(path)),
     )
     ->expect
-    ->toEqual([Some(false), Some(false), Some(false), Some(true)])
+    ->toEqual([Some(false), Some(false), Some(false), Some(false), Some(true), Some(true)])
   })
+  // Two values of which nothing is known that tells them apart are two all the same.
+  "two values without a name and without a line are two, told by their number"->test(() => {
+    [
+      (
+        ".env.local",
+        [
+          ({name: None, line: None, value: secret}: CheckSecrets_Values.named),
+          {name: None, line: None, value: second},
+        ],
+        [],
+      ),
+    ]
+    ->CheckSecrets_Report.targetsOf
+    ->CheckSecrets_Report.linesOf([found([disk("a.txt", 1)]), found([disk("b.txt", 2)])])
+    ->expect
+    ->toEqual([
+      "  the value of a variable that is not named in .env.local (value 1 of 2):",
+      "    a.txt, line 1",
+      "  the value of a variable that is not named in .env.local (value 2 of 2):",
+      "    b.txt, line 2",
+    ])
+  })
+  // The file on disk and the staged one are told apart only of a file that has both.
+  "two values of one line of a file that has no staged version are told without a word of versions"->test(
+    () => {
+      [
+        (
+          ".env.local",
+          [
+            ({name: None, line: Some(3), value: secret}: CheckSecrets_Values.named),
+            {name: None, line: Some(1), value: second},
+            {name: None, line: Some(3), value: second},
+          ],
+          [],
+        ),
+      ]
+      ->CheckSecrets_Report.targetsOf
+      ->CheckSecrets_Report.linesOf([found([disk("a.txt", 1)]), found([disk("b.txt", 2)])])
+      ->expect
+      ->toEqual([
+        "  the value of line 1, line 3 in .env.local:",
+        "    a.txt, line 1",
+        "  the value of line 3 in .env.local:",
+        "    b.txt, line 2",
+      ])
+    },
+  )
   "the name of a file that has nothing in common with a value is shown, committed or not"->test(
     () => {
       found([disk("keys/made-up.txt", 1)])

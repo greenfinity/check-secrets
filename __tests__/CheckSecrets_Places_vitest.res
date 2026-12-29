@@ -529,6 +529,37 @@ index 1111111..2222222 100644
   "none of a file that has no value"->test(() => {
     "nothing\nof a value\n"->inFile->expect->toEqual([{places: [], more: 0, others: 0}])
   })
+  // A file is gone through a stretch at a time: what is kept at once does not grow with
+  // the file, and the lines are counted on from stretch to stretch.
+  "the lines of a file of many stretches, counted, and the first of them kept"->test(() => {
+    let lines = 300000
+    `${secret}\n`
+    ->String.repeat(lines)
+    ->inFile
+    ->Array.map(({places, more}) => (places->Array.length, more))
+    ->expect
+    ->toEqual([(10, lines - 10)])
+  })
+  "a line far into a file, by its number"->test(() => {
+    (`nothing of a value\n`->String.repeat(200000) ++ `${secret}\nnothing\n${secret}\n`)
+    ->inFile
+    ->placesOf
+    ->expect
+    ->toEqual([disk(200001), disk(200003)])
+  })
+  "a value of several lines that begins at the end of a stretch, at the line it begins in"->test(
+    () => {
+      let value = "made-up first line\nmade-up second line"
+      let places = CheckSecrets_Places.make([[value]], ~most=10)
+      // The value begins some characters before the stretch would end.
+      let before = "x"->String.repeat(CheckSecrets_Places.span - 21)
+      places->CheckSecrets_Places.inFile(
+        ~path="notes.txt",
+        `one\n${before}\n${value}\nlast\n`->NodeJs.Buffer.fromString,
+      )
+      places->CheckSecrets_Places.found->placesOf->expect->toEqual([disk(3)])
+    },
+  )
   "the first places only, as many as are kept, and the others counted"->test(() => {
     `${secret}\n`
     ->String.repeat(25)

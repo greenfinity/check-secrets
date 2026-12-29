@@ -3,8 +3,8 @@
 // for each text what no line of a "yes" may show: every piece of it that some reading
 // counts as part of a value.
 //
-// The pieces are made-up words, each one once in a text, so that a word is found again
-// wherever it is shown. Which words are parts of a value is said three times over, and a
+// The pieces are made-up words of ten letters, each one once in a text, so that a word is
+// found again wherever it is shown. Which words are parts of a value is said three times over, and a
 // word counts when any of the three says so:
 //   - by the one who wrote the text: `written` knows which lines it meant as one value;
 //   - by Node's parser: the words in the values it reads;
@@ -95,8 +95,20 @@ type made = {text: string, parts: array<string>, names: array<string>}
     found
   }
 
-  let wordOf = number => `Tok${(1000000 + number)->Int.toString}`
-  let words = /Tok\d{7}/g
+  // A word for a number: five letters that say the number, twice over. Two such words
+  // have no more than four characters in a row in common, so that no word is taken for
+  // a piece of another (a "yes" does not show a name that has 8 characters in common
+  // with a value).
+  let wordOf = number => {
+    let letter = (place, first) =>
+      String.fromCharCode((first ? 65 : 97) + (number / place)->Int.mod(26))
+    let half = `${letter(1, true)}${letter(26, false)}${letter(676, false)}${letter(
+        17576,
+        false,
+      )}${letter(456976, false)}`
+    `${half}${half}`
+  }
+  let words = /[A-Z][a-z]{4}[A-Z][a-z]{4}/g
 )
 
 // The words of a text.
@@ -135,7 +147,7 @@ let make = seed => {
     | 0 | 1 | 2 | 3 => [`${name()}=${value()}`]
     | 4 => [`export ${name()}=${value()} # ${word()}`]
     | 5 => [`${name()} = "${value()} ${value()}"`]
-    | 6 => [`${name()}='${value()} "${value()}" \\ ${value()}'  # ${word()}`]
+    | 6 => [`  ${name()}='${value()} ${value()}'  # ${word()} "${word()}" \\ $(${word()}`]
     | 7 => [`# ${word()}=${word()}`, ""]
     // A value of several lines in quotes, a line of it like one that sets a variable.
     | 8 => [`${name()}="${value()}`, `${value()}=${value()}`, `${value()}"`]
@@ -182,3 +194,158 @@ let make = seed => {
     names,
   }
 }
+
+// A line that the rule takes for a whole line of its own (CheckSecrets_Values.namesTold),
+// the same for the same number: one of many that are made at random, of which most have
+// something in them that the rule does not let in, and are thrown away. What is left is
+// what the rule lets through, with whatever it lets through, and not what somebody thinks
+// it lets through. The names are a shell's own words among others.
+let wholeLine = seed => {
+  let state = ref(next(seed * 7919 + 17))
+  let pick = below => {
+    state := next(state.contents)
+    (state.contents / 65536)->Int.mod(below)
+  }
+  let among = texts => texts->Array.get(pick(texts->Array.length))->Option.getOr("")
+  // Any printable character of ASCII, a tab at times.
+  let any = () => pick(40) == 0 ? "\t" : String.fromCharCode(32 + pick(95))
+  let allowed = "abcXYZ019_.-/:@+=,%~~=::/"
+  let some = (length, character) => Array.fromInitializer(~length, _ => character())->Array.join("")
+  let character = () => pick(6) == 0 ? any() : allowed->String.charAt(pick(allowed->String.length))
+  let candidate = () =>
+    if pick(12) == 0 {
+      `${among(["", "  ", "\t"])}#${some(pick(24), any)}`
+    } else if pick(40) == 0 {
+      among(["", "   ", "\t"])
+    } else {
+      let value = some(pick(14), character)
+      `${among(["", "", "", "  ", "\t"])}${among(["", "", "", "export ", "export\t"])}${among([
+          "KEY",
+          "API_KEY",
+          "_x9",
+          "A",
+          "if",
+          "then",
+          "else",
+          "elif",
+          "fi",
+          "case",
+          "esac",
+          "for",
+          "select",
+          "while",
+          "until",
+          "do",
+          "done",
+          "in",
+          "function",
+          "time",
+          "coproc",
+          "export",
+          "readonly",
+          "local",
+          "declare",
+          "typeset",
+          "unset",
+          "path",
+          "PATH",
+          "IFS",
+        ])}${among(["=", "=", "=", "=", " = ", " =", "= "])}${switch pick(4) {
+        | 0 => `'${value}'`
+        | 1 => `"${value}"`
+        | _ => value
+        }}${switch pick(5) {
+        | 0 => ` # ${some(pick(20), any)}`
+        | 1 => `#${some(pick(8), any)}`
+        | 2 => among([" ", "\t", "   "])
+        | _ => ""
+        }}`
+    }
+  let rec made = tries => {
+    let line = candidate()
+    if !(line->String.includes("\n")) && line->CheckSecrets_Values.namesTold {
+      line
+    } else if tries > 2000 {
+      "KEY=made-up"
+    } else {
+      made(tries + 1)
+    }
+  }
+  made(0)
+}
+
+// The pattern the npm package dotenv (version 16) reads the lines of an env file with:
+// written down here as test data, after the package's source, and not taken from an
+// installed copy of it. The package itself is not used and not installed.
+let dotenvLine = /(?:^|^)\s*(?:export\s+)?([\w.-]+)(?:\s*=\s*?|:\s+?)(\s*'(?:\\'|[^'])*'|\s*"(?:\\"|[^"])*"|\s*`(?:\\`|[^`])*`|[^#\r\n]+)?\s*(?:#.*)?(?:$|$)/gm
+
+// The line that is put after a line to see whether what reads the two reads the first
+// one on into the second.
+let after = "PieceOfSecret77=moretext123"
+
+// Whether the names and values of a text, as some reader read them, show that the reader
+// read a line on into the line `after`: that line is not a variable of its own with its
+// own value, or its name is in another value.
+let readOn = entries =>
+  !(
+    entries->Array.some(((name, value)) =>
+      name == "PieceOfSecret77" && value->String.trim == "moretext123"
+    )
+  ) ||
+  entries->Array.some(((_, value)) => value->String.includes("PieceOfSecret77"))
+
+// What may stand after the two lines: nothing, or a line with a quote in it. A reader
+// that took a quote for open goes on to where it is closed, and one that finds none may
+// read the line as it stands.
+let closers = ["", "# end'\n", "# end\"\n", "# end`\n"]
+
+// Whether Node's parser reads this line on into the next.
+let nodeReadsOn = line =>
+  closers->Array.some(closer =>
+    `${line}\n${after}\n${closer}`->NodeJsGaps.Util.parseEnv->Dict.toArray->readOn
+  )
+
+// Whether the dotenv pattern does.
+let dotenvReadsOn = line =>
+  closers->Array.some(closer => {
+    // The package makes every line end a line feed before it reads.
+    let text = `${line}\n${after}\n${closer}`->String.replaceRegExp(/\r\n?/g, "\n")
+    dotenvLine->RegExp.setLastIndex(0)
+    let rec all = found =>
+      switch dotenvLine->RegExp.exec(text) {
+      | Some(result) =>
+        let caught = group =>
+          result
+          ->RegExp.Result.matches
+          ->Array.get(group)
+          ->Option.flatMap(text => text)
+          ->Option.getOr("")
+        all(found->Array.concat([(caught(0), caught(1))]))
+      | None => found
+      }
+    all([])->readOn
+  })
+
+// The shells of this machine among these, each asked to read and not to run (-n): a
+// shell that is not installed is none.
+let shell = (name, script) =>
+  NodeJsGaps.ChildProcess.spawnSync(
+    name,
+    ["-n"],
+    {cwd: NodeJs.Os.tmpdir(), maxBuffer: 1 << 20, input: script->NodeJs.Buffer.fromString},
+  )
+let shells = () =>
+  ["bash", "dash", "zsh"]->Array.filter(name =>
+    shell(name, ":\n").status->Nullable.toOption == Some(0)
+  )
+
+// Whether a shell reads this line on into the next. The line is put where the line after
+// it has to be a line of its own for the whole to be read without a fault: before the
+// `fi` of an `if`, and before `after` and that `fi`. A shell that reads the line on, from
+// a quote, a backslash, a `${`, a word of its own, takes the `fi` into it, and finds none.
+// Nothing of this is run.
+let shellReadsOn = (name, line) =>
+  [
+    `if true; then\n:\n${line}\nfi\n`,
+    `if true; then\n:\n${line}\n${after}\nfi\n`,
+  ]->Array.some(script => shell(name, script).status->Nullable.toOption != Some(0))

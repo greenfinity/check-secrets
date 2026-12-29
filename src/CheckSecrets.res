@@ -229,29 +229,31 @@ let answer = async (~cwd, ~arguments, ~environment) => {
   answer
 }
 
-%%private(
-  let process = NodeJsGaps.Process.process
+%%private(let process = NodeJsGaps.Process.process)
 
-  // What is written is written when it can be: an output that was closed (a reader that
-  // took the first line, or none) ends nothing and changes no status.
-  let writeWhateverBecomesOfIt = () => {
-    process->NodeJs.Process.stdout->NodeJs.Stream.onError(_ => ())->ignore
-    process->NodeJs.Process.stderr->NodeJs.Stream.onError(_ => ())->ignore
-  }
+// What is written is written when it can be: an output that was closed (a reader that
+// took the first line, or none) ends nothing and changes no status. Without this, what
+// the process is told of a closed output is an error nobody takes, and ends it.
+let writeWhateverBecomesOfIt = () => {
+  process->NodeJs.Process.stdout->NodeJs.Stream.onError(_ => ())->ignore
+  process->NodeJs.Process.stderr->NodeJs.Stream.onError(_ => ())->ignore
+}
 
-  // From here on the process ends with the status of the answer, whatever is thrown and
-  // wherever: nothing of what tells a "yes" changes it.
-  let endAs = status => {
-    process->NodeJsGaps.Process.setExitCode(status)
-    process
-    ->NodeJs.Process.onUncaughtException((_, _) => process->NodeJs.Process.exitWithCode(status))
-    ->ignore
-  }
-)
+// From here on the process ends with this status, that of the answer, in two cases in
+// which it would end with another: when something is thrown that nothing catches, and
+// when it has nothing left to do before `main` came to its end. Nothing of what tells a
+// "yes" changes the status. A signal that ends the process is none of this: a check that
+// was killed has not answered (bin/check-secrets.mjs says so).
+let endAs = status => {
+  process->NodeJsGaps.Process.setExitCode(status)
+  process
+  ->NodeJs.Process.onUncaughtException((_, _) => process->NodeJs.Process.exitWithCode(status))
+  ->ignore
+}
 
 // Prints the answer, then the lines that tell a "yes", and gives the status the process
-// ends with: that of the answer, whatever became of those lines. git runs with the
-// environment of the process.
+// ends with: that of the answer, whatever became of those lines, as long as the process
+// is not ended from outside. git runs with the environment of the process.
 let main = async (~cwd, ~arguments) => {
   writeWhateverBecomesOfIt()
   let (answer, tell) = await answered(~cwd, ~arguments, ~environment=None)

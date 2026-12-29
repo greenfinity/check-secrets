@@ -97,8 +97,8 @@ let hashed = "abcd#made-up-0123456789"
     ->expect
     ->toEqual([told("KEY", 2, secret), told("KEY", 2, secret)])
   })
-  "the name without export, quotes, a comment and the spaces around the equals sign"->test(() => {
-    `  export KEY = "${secret}"  # a made-up account\n`
+  "the name without export, quotes, a comment and the spaces before it"->test(() => {
+    `  export KEY="${secret}"  # a made-up account\n`
     ->named
     ->expect
     ->toEqual([told("KEY", 1, secret), told("KEY", 1, secret)])
@@ -144,28 +144,63 @@ let hashed = "abcd#made-up-0123456789"
     ->expect
     ->toEqual([byLine(2, secret)])
   })
+  // The parser takes the last line that sets a name, and a line inside a value of several
+  // lines sets nothing to it: the line with the same name there is not the line of the
+  // value.
+  "the line that has the value, not a later line of that name inside a value of several lines"->test(
+    () => {
+      `KEY=old-value-0001\nOTHER="start\nKEY=inner-value-2\nend"\n`
+      ->named
+      ->Array.filter(({value}) => value == "old-value-0001" || value == "inner-value-2")
+      ->expect
+      ->toEqual([
+        byLine(1, "old-value-0001"),
+        byLine(1, "old-value-0001"),
+        byLine(3, "inner-value-2"),
+      ])
+    },
+  )
+  // The parser takes every carriage return out of the text before it reads it.
+  "the line of a name that has a lone carriage return in it"->test(() => {
+    `PORT=8080\nA\rB=${secret}\n`
+    ->named
+    ->Array.filter(({value}) => value == secret)
+    ->expect
+    ->toEqual([byLine(2, secret)])
+  })
+  // A byte order mark is, to the parser, a part of the first name.
+  "the line of the first variable of a file that begins with a byte order mark"->test(() => {
+    `\uFEFFKEY=${secret}\nPORT=8080\n`
+    ->named
+    ->Array.filter(({value}) => value == secret)
+    ->expect
+    ->toEqual([byLine(1, secret), byLine(1, secret)])
+  })
   "no name where what stands before the equals sign is no plain name"->test(() => {
     `"odd" name = ${secret}\n`->named->Array.map(({name}) => name)->expect->toEqual([None])
   })
 })
 
-// A line that every reading takes for a whole line of its own, and one that some reading
-// goes on from: with one of the second kind in a file, no name of the file is told.
+// A line that whatever reads the file takes for a whole line of its own: it is made of
+// what the rule lets in, and of nothing else. With one other line in a file, no name of
+// the file is told.
 "check-secrets, the lines of an env file whose names are told"->describe(() => {
   [
     ("an empty text", ""),
     ("a plain line", "KEY=made-up-0123456789"),
-    ("empty lines and comments", "\n  \n# a comment with a \" and a \\\nKEY=made-up\n"),
-    ("export and spaces around the equals sign", "  export KEY = made-up-0123"),
+    ("empty lines and comments", "\n  \n# a comment with a \" and a \\ and a $(\nKEY=made-up\n"),
+    ("export and an indent", "  export KEY=made-up-0123"),
     ("no value", "KEY="),
     ("no value and a comment", "KEY= # the key of a made-up account"),
-    ("a comment after the value", "KEY=made-up # with a ' and a \" in it"),
-    ("a # inside the value", "KEY=made#up-0123456789"),
-    ("an address with & and = in it", "URL=https://example.invalid/a?b=1&c=2"),
-    ("single quotes, with anything but a single quote in them", `KEY='{"a": "b\\n", c: $(d)}'`),
-    ("double quotes", `KEY="made up, it's $HOME and \${more}"`),
-    ("double quotes with a backslash before a letter and before a backslash", `KEY="a\\nb\\\\"`),
-    ("a comment after a quoted value", `KEY="made-up" # a comment`),
+    ("a comment after the value, with anything in it", "KEY=made-up # with a ' and a \" and a \\"),
+    ("spaces at the end of a line after a value", "KEY=made-up  \t"),
+    ("an address", "URL=https://app:made-up@example.invalid:8443/a/b%20c"),
+    ("what base64 is made of", "KEY=abc+DEF/0123=="),
+    ("a tilde inside a value", "KEY=made~up,more"),
+    ("single quotes, with spaces in them", "KEY='made up 0123'"),
+    ("double quotes, with spaces in them", `KEY="made up, 0123"`),
+    ("a comment after a quoted value", `KEY="made-up" # it's a "comment"`),
+    ("names that are words of a shell", "while=made-up\nif=1\ndo=2\nexport fi=3\n"),
     ("CRLF line ends", "A=made-up-1\r\nB='made-up-2'\r\n"),
   ]->Array.forEach(((what, text)) =>
     `are told with ${what}`->test(() => text->CheckSecrets_Values.namesTold->expect->toBe(true))
@@ -174,29 +209,134 @@ let hashed = "abcd#made-up-0123456789"
     ("a double quote that is not closed", `KEY="made-up`),
     ("a single quote that is not closed", `KEY='made-up`),
     ("a quote inside a value without quotes", `KEY=made"up`),
-    ("a backslash before the closing quote", `KEY="made-up\\"`),
+    ("a single quote in double quotes", `KEY="made'up"`),
+    ("a backslash before the closing double quote", `KEY="made-up\\"`),
+    ("a backslash before the closing single quote", `KEY='made-up\\'`),
+    ("a backslash in double quotes", `KEY="made\\nup"`),
     ("a second quote after the closing one", `KEY="made"up"`),
     ("text after the closing quote", `KEY="made-up" more`),
-    ("a quote in the comment after a quoted value", `KEY="made-up" # it's`),
+    ("a comment directly after the closing quote", `KEY="made-up"#more`),
     ("a backslash in a value without quotes", `KEY=made\\up`),
     ("a backslash at the end of a line", "KEY=made-up\\"),
     ("a backtick", "KEY=`made-up`"),
     ("a backtick in double quotes", "KEY=\"made `up`\""),
     ("$( in a value", "KEY=$(made-up"),
-    ("$( in double quotes", `KEY="made $(up"`),
+    ("${ that is not closed", "KEY=${NOPE:-made-up"),
+    ("a $ in double quotes", `KEY="made $up"`),
+    ("a # directly after the equals sign", "KEY=#'made-up"),
+    ("a # inside a value", "KEY=made#up-0123456789"),
     ("a here-document", "KEY=made-up<<END"),
     ("a | at the end of the value", "KEY=made-up|"),
     ("&& at the end of the value", "KEY=made-up&&"),
+    (";{ at the end of the value", "KEY=made-up;{"),
+    ("an address with ? and & in it", "URL=https://example.invalid/a?b=1&c=2"),
     ("a space in a value without quotes", "KEY=made up"),
+    ("a space before the equals sign", "KEY =made-up"),
+    ("a space after the equals sign", "KEY= made-up"),
+    ("a space after the equals sign and nothing else", "KEY= "),
+    ("a tab after the equals sign and nothing else", "KEY=\t"),
+    ("a tilde at the beginning of a value", "KEY=~made-up"),
+    ("a tab in a quoted value", "KEY='made\tup'"),
+    ("a letter outside ASCII in a value", "KEY=mäde-up"),
+    ("a letter outside ASCII in a comment", "# clé\nKEY=made-up"),
+    ("a lone carriage return", "A=made-up-1\rB=made-up-2"),
+    ("a byte order mark", "\uFEFFKEY=made-up"),
     ("a line that sets nothing", "made-up-0123456789"),
     ("a name with a dot in it", "my.key=made-up"),
     ("words before the name", "some words KEY=made-up"),
     ("export without a value", "export KEY"),
     ("one such line after plain ones", "A=made-up-1\nB=made-up-2\nmade-up-3\n"),
     ("one such line before plain ones", "made-up-1\nA=made-up-2\n"),
-  ]->Array.forEach(((what, text)) =>
+  ]
+  ->Array.concat(
+    [
+      "!",
+      "*",
+      "?",
+      "[",
+      "]",
+      "{",
+      "}",
+      "<",
+      ">",
+      "^",
+      ";",
+      "(",
+      ")",
+      "|",
+      "&",
+      "$",
+    ]->Array.map(character => (`a ${character} in a value`, `KEY=made${character}up`)),
+  )
+  ->Array.forEach(((what, text)) =>
     `are not told with ${what}`->test(
       () => text->CheckSecrets_Values.namesTold->expect->toBe(false),
+    )
+  )
+})
+
+// The rule, tried on the readers themselves and not on a description of them: lines that
+// the rule takes for whole (TestLib_EnvTexts.wholeLine, made at random and kept when the
+// rule lets them through), each with a line that sets a variable after it, are given to
+// the shells of this machine, which are asked to read them and not to run them (-n), to
+// Node's parser, and to the pattern of the dotenv package. None may read such a line on
+// into the next. A shell that is not installed is not asked.
+"check-secrets, a line the rule takes for whole, read by the readers themselves"->describe(() => {
+  let lines =
+    Array.fromInitializer(~length=400, seed => seed->TestLib_EnvTexts.wholeLine)
+    ->Set.fromArray
+    ->Set.toArray
+  let shells = TestLib_EnvTexts.shells()
+  "is made in numbers, and each is a line whose name is told"->test(() => {
+    (lines->Array.length > 300, lines->Array.every(CheckSecrets_Values.namesTold))
+    ->expect
+    ->toEqual((true, true))
+  })
+  "is asked of a shell at least: bash is on every machine the tests run on"->test(() => {
+    shells->Array.includes("bash")->expect->toBe(true)
+  })
+  shells->Array.forEach(shell =>
+    `is not read on into the next line by ${shell}`->test(
+      () => {
+        lines
+        ->Array.filter(line => shell->TestLib_EnvTexts.shellReadsOn(line))
+        ->expect
+        ->toEqual([])
+      },
+    )
+  )
+  "is not read on into the next line by Node's parser"->test(() => {
+    lines->Array.filter(TestLib_EnvTexts.nodeReadsOn)->expect->toEqual([])
+  })
+  "is not read on into the next line by the pattern of the dotenv package"->test(() => {
+    lines->Array.filter(TestLib_EnvTexts.dotenvReadsOn)->expect->toEqual([])
+  })
+  // The other way round: the questions do find a reader that reads on. Each of these
+  // lines is one the rule does not take for whole, and one that the reader named with it
+  // reads on into the next.
+  [
+    ("${ that is not closed", "KEY=${NOPE:-abcdefgh", "bash"),
+    ("a # after the equals sign and a quote after it", "KEY=#'abcdefgh", "bash"),
+    ("a backslash at the end of the line", "KEY=abcdefgh\\", "bash"),
+    (";{ at the end of the line", "KEY=abcdefgh;{", "bash"),
+    ("a word of the shell before a space and the equals sign", "while = abcdefgh", "bash"),
+    ("a quote that is not closed", `KEY="abcdefgh`, "bash"),
+    ("a backslash before the closing single quote", "KEY='abcdefgh\\'", "dotenv"),
+    ("an empty value and a space", "KEY= ", "node"),
+  ]->Array.forEach(((what, line, reader)) =>
+    `${reader} does read on from ${what}, which the rule does not take for whole`->test(
+      () => {
+        (
+          line->CheckSecrets_Values.namesTold,
+          switch reader {
+          | "node" => line->TestLib_EnvTexts.nodeReadsOn
+          | "dotenv" => line->TestLib_EnvTexts.dotenvReadsOn
+          | shell => shell->TestLib_EnvTexts.shellReadsOn(line)
+          },
+        )
+        ->expect
+        ->toEqual((false, true))
+      },
     )
   )
 })

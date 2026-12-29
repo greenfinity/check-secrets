@@ -125,6 +125,24 @@ let answer = (repository, args) => {
 // The top of a worktree as git names it: the temporary folder is behind a link on macOS.
 let top = repository => repository->gitOutput(["rev-parse", "--show-toplevel"])
 
+// The command of this repository run with more in its environment than the tests give it
+// otherwise: the options of node, for one.
+let checkIn = (repository, args, ~more) => {
+  let result = NodeJs.ChildProcess.spawnSync(
+    script,
+    args,
+    {
+      cwd: repository,
+      env: Dict.fromArray(environment(repository)->Dict.toArray->Array.concat(more)),
+    },
+  )
+  {
+    status: result.status->Nullable.make->Nullable.toOption,
+    stdout: result.stdout->NodeJs.Buffer.toString,
+    stderr: result.stderr->NodeJs.Buffer.toString,
+  }
+}
+
 // A git command that makes a commit, with this date as the commit's own: the order git
 // lists commits in goes by their dates.
 let gitAt = (repository, date, args) => {

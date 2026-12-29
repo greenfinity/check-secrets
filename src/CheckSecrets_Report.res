@@ -29,22 +29,27 @@
 // line of an env file or of a tracked file that holds it, and no word of git's about a
 // failure. What is shown beside the words of the report are names: of env files, as the
 // first line has them; of variables; of tracked files; of commits. A name is shown only
-// when it is known that showing it publishes nothing:
+// when it is known that showing it publishes nothing. What a name can give away is a
+// piece of a value, so the question is the same for every name: does it have something
+// in common with a value that is looked for, whichever value? "In common" is a run of
+// 8 characters or more that stands in the name and in the value, anywhere in either: 8
+// is the length from which a value is looked for at all. A name shorter than that has
+// nothing in common with any value.
 //   - The name of a variable comes from an env file, of which nothing is public. It is
-//     shown when it has nothing in common with a value that is looked for: no such value
-//     is in it, and it is in none. Or else the number of its line is.
-//   - The name of a file is shown when it has nothing in common with a value that is
-//     looked for: no value is in the name, and neither the name nor a part of it between
-//     two `/`, of 8 characters or more, is in a value. A name that has is shown only when
-//     git says that a file of exactly that name is committed already, outside what is
-//     looked at: in the last commit, for the staged changes and the tracked files; in
-//     a commit the range begins after, for a range of commits. Such a name is in the
-//     repository, and showing it publishes nothing; the report never says which part of
-//     it is a value. Whenever git does not say so (no such commit, a file in a merge that
-//     is not finished, a name git cannot be asked, a git that fails), the name is not
-//     shown. It is asked of git, not read out of the changes.
+//     shown when it has nothing in common with a value. Or else the number of its line
+//     is.
+//   - The name of a file is shown when it has nothing in common with a value. A name
+//     that has is shown only when git says that a file of exactly that name is committed
+//     already, outside what is looked at: in the last commit, for the staged changes and
+//     the tracked files; in a commit the range begins after, for a range of commits.
+//     Such a name is in the repository, and showing it publishes nothing; the report
+//     never says which part of it is a value. Whenever git does not say so (no such
+//     commit, a file in a merge that is not finished, a name git cannot be asked, a git
+//     that fails), the name is not shown. It is asked of git, not read out of the
+//     changes.
 //   - The name of a file in which the value that is reported was found is never shown.
-//   - The short name of a commit is shown when it has nothing in common with a value.
+//   - The short name of a commit is shown when the whole name of the commit, which the
+//     short one is the beginning of, has nothing in common with a value.
 // A name is shown without the characters that could end a line.
 //
 // The report is made after the answer, and decides nothing (CheckSecrets_Places). When
@@ -59,7 +64,8 @@ let most = 10
 type source = {file: string, name: option<string>, line: option<int>, staged: bool}
 
 // What is told as one value: what the same lines of the same files have. Those are one
-// value, or what the parser and the shell read of one line in two ways.
+// value, or what the parser and the shell read of one line in two ways. A value of which
+// a line is not known is one by itself.
 type target = {sources: array<source>, values: array<string>}
 
 %%private(
@@ -112,7 +118,11 @@ let targetsOf = files => {
   )
   let targets = Map.make()
   sources->Map.forEachWithKey((sources, value) => {
-    let key = sources->JSON.stringifyAny->Option.getOr("")
+    // Two values are one only where it is known that the same lines have both.
+    let key =
+      sources->Array.every(({line}) => line != None)
+        ? sources->JSON.stringifyAny->Option.getOr("")
+        : `\u0000${value}`
     switch targets->Map.get(key) {
     | None => targets->Map.set(key, {sources, values: [value]})
     | Some(target) => target.values->Array.push(value)
@@ -130,6 +140,11 @@ type row = {place: CheckSecrets_Places.place, numbers: array<int>, mutable names
 // names that have something in common with a value, and the short names of the commits.
 type known = {
   targets: array<target>,
+  // Every run of `common` characters of every value, with the number of a target that
+  // has it: what a name is looked through for.
+  runs: Map.t<string, int>,
+  // The env files of which a staged version was read beside the one on disk.
+  tracked: Set.t<string>,
   values: array<string>,
   // How many lines set each variable of each file, and how many targets have a value of
   // each line: where it is more than one, the line and the version are told.
@@ -141,6 +156,11 @@ type known = {
   short: Map.t<string, string>,
 }
 
+// How long a run of characters is that a name and a value have in common, from which on
+// the name is taken for one that can give a piece of the value away: the length from
+// which a value is looked for.
+let common = CheckSecrets_Values.shortest
+
 %%private(
   let lineBreakers = /[\x00-\x1f\x7f]/g
 
@@ -149,27 +169,30 @@ type known = {
 
   let unique = texts => texts->Set.fromArray->Set.toArray
 
-  // Whether a name has something in common with a value: the value is in the name, or
-  // one of these parts of the name is in the value.
-  let inCommon = (name, value, ~parts) =>
-    name->String.includes(value) || parts->Array.some(part => value->String.includes(part))
-
-  // The parts of a name that are looked for in the values: the name itself, when it is
-  // long enough to be a value, and of a path what is between two `/`.
-  let partsOf = name =>
-    [name]
-    ->Array.concat(name->String.split("/"))
-    ->Array.filter(part => part->String.length >= CheckSecrets_Values.shortest)
+  // The number of a target a name has something in common with: a run of `common`
+  // characters of the name is one of a value. The name is gone through once, run by
+  // run, and each run is looked up among those of the values: the time grows with the
+  // length of the name, and not with how many values there are.
+  let inCommon = (name, ~known) => {
+    let last = name->String.length - common
+    let rec from = at =>
+      if at > last {
+        None
+      } else {
+        switch known.runs->Map.get(name->String.slice(~start=at, ~end=at + common)) {
+        | Some(target) => Some(target)
+        | None => from(at + 1)
+        }
+      }
+    from(0)
+  }
 
   let variableKey = (file, name) => `${file}\u0000${name}`
   let lineKey = ({file, name, line}) =>
     `${file}\u0000${name->Option.getOr("")}\u0000${line->Option.getOr(0)->Int.toString}`
 
   // The name of a variable, when it may be shown.
-  let shownName = (name, ~known) =>
-    name->Option.filter(name =>
-      !(known.values->Array.some(value => name->inCommon(value, ~parts=name->partsOf)))
-    )
+  let shownName = (name, ~known) => name->Option.filter(name => name->inCommon(~known) == None)
 
   // What tells the values of a target in one env file: the sources that are one line,
   // in one, with whether the file on disk has it and whether the staged version has.
@@ -197,8 +220,11 @@ type known = {
           Some(`line ${line->Int.toString}`)
         | _ => None
         },
-        // Another value is the value of the same line: that of the other version.
-        known.shared->Map.get(source->lineKey)->Option.getOr(0) > 1 && !(disk && staged)
+        // Another value is the value of the same line: that of the other version of a
+        // file that has two.
+        known.tracked->Set.has(source.file) &&
+        known.shared->Map.get(source->lineKey)->Option.getOr(0) > 1 &&
+        !(disk && staged)
           ? Some(staged ? "the staged file" : "the file on disk")
           : None,
       ]->Array.keepSome
@@ -224,33 +250,17 @@ type known = {
       )
       ->Array.join(", of ")}`
 
-  // Why the name of a file is not shown unless git says that it is committed already:
-  // what it has in common with a value. None when it has nothing.
-  let inCommonWith = (path, ~known) =>
-    known.targets->Array.findMap(target =>
-      if target.values->Array.some(value => path->String.includes(value)) {
-        Some(`${target->named(~known)} is in it`)
-      } else if (
-        target.values->Array.some(value =>
-          path->inCommon(value, ~parts=path->partsOf->Array.concat([path]))
-        )
-      ) {
-        Some(`a part of it is in ${target->named(~known)}`)
-      } else {
-        None
-      }
-    )
-
   let commitOf = (commit, ~known) =>
     if commit == "" {
       "a commit git did not name"
+    } else if commit->inCommon(~known) != None {
+      "a commit whose name is not shown"
     } else {
       // git's short name, or without it the start of the name git wrote.
-      let short =
-        known.short->Map.get(commit)->Option.getOr(commit->String.slice(~start=0, ~end=12))
-      known.values->Array.some(value => short->inCommon(value, ~parts=[short]))
-        ? "a commit whose name is not shown"
-        : `commit ${short->plain}`
+      `commit ${known.short
+        ->Map.get(commit)
+        ->Option.getOr(commit->String.slice(~start=0, ~end=12))
+        ->plain}`
     }
 
   let fromOf = (from: CheckSecrets_Places.from, ~known) =>
@@ -264,9 +274,11 @@ type known = {
   let fileOf = (path, ~known) =>
     switch path {
     | Some(path) =>
-      switch path->inCommonWith(~known) {
-      | Some(reason) if !(known.committed->Set.has(path)) =>
-        `a file whose name is not shown: it is not committed already, and ${reason}`
+      switch path->inCommon(~known)->Option.flatMap(target => known.targets->Array.get(target)) {
+      | Some(target) if !(known.committed->Set.has(path)) =>
+        `a file whose name is not shown: it is not committed already, and has ${common->Int.toString} characters or more in common with ${target->named(
+            ~known,
+          )}`
       | _ => path->plain
       }
     | None => "a file git did not name"
@@ -379,8 +391,27 @@ type known = {
       ->unique
       ->Array.forEach(key => shared->Map.set(key, shared->Map.get(key)->Option.getOr(0) + 1))
     })
+    let runs = Map.make()
+    let tracked = Set.make()
+    targets->Array.forEachWithIndex(({sources, values}, index) => {
+      sources->Array.forEach(({file, staged}) =>
+        if staged {
+          tracked->Set.add(file)
+        }
+      )
+      values->Array.forEach(value =>
+        for at in 0 to value->String.length - common {
+          let run = value->String.slice(~start=at, ~end=at + common)
+          if !(runs->Map.has(run)) {
+            runs->Map.set(run, index)
+          }
+        }
+      )
+    })
     {
       targets,
+      runs,
+      tracked,
       values: targets->Array.flatMap(({values}) => values),
       lines,
       shared,
@@ -410,11 +441,24 @@ let linesOf = (
     short: short->Map.fromArray,
   }
   let first = first->Option.getOr(known.values)->Set.fromArray
+  // Two values that nothing tells apart are told as two all the same: by their number.
+  let names = targets->Array.map(target => target->named(~known))
+  let alike = name => names->Array.filter(other => other == name)->Array.length
+  let numberOf = index =>
+    names
+    ->Array.slice(~start=0, ~end=index + 1)
+    ->Array.filter(other => Some(other) == names->Array.get(index))
+    ->Array.length
   targets->Array.flatMapWithIndex((target, index) =>
     if !(target.values->Array.some(value => first->Set.has(value))) {
       []
     } else {
-      [`  ${target->named(~known)}:`]->Array.concat(
+      let name = target->named(~known)
+      [
+        alike(name) == 1
+          ? `  ${name}:`
+          : `  ${name} (value ${numberOf(index)->Int.toString} of ${alike(name)->Int.toString}):`,
+      ]->Array.concat(
         switch found->Array.get(index) {
         | Some({places: []}) | None => [notFound]
         | Some({places} as found) =>
@@ -489,7 +533,7 @@ let linesOf = (
       ~committed=kept
       ->Array.filterMap(({path}) => path)
       ->unique
-      ->Array.filter(path => path->inCommonWith(~known) != None)
+      ->Array.filter(path => path->inCommon(~known) != None)
       ->committedAmong(~mode, ~root, ~environment),
       ~short=kept
       ->Array.filterMap(({from}) =>
