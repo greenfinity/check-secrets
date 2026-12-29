@@ -524,7 +524,7 @@ let first = (files, {what}) => `yes: a value of ${files} is in ${what}. ${advice
   })
 })
 
-"check-secrets, the names a yes shows and those it does not"->describe(() => {
+"check-secrets, the names of files a yes shows and those it does not"->describe(() => {
   // The value is in the name itself: showing the name would show the value.
   "not the name of a file that has the value in it"->test(() => {
     let repository = repository()
@@ -541,23 +541,210 @@ let first = (files, {what}) => `yes: a value of ${files} is in ${what}. ${advice
       ],
     ))
   })
-  "not the name of a file that has another value in it: the variable of that value instead"->test(
+  // A setting that is no secret, the path of a folder, is in the names of the very files a
+  // person has to look at. Those names are committed: showing them publishes nothing.
+  "the name of a committed file as it is, though another value is in it"->test(() => {
+    let repository = repositoryOf(Some(`KEY=${secret}\nUPLOADS=made-up/uploads\n`))
+    repository->commitAll([("made-up/uploads/list.txt", `nothing\n${secret}\n`)])
+    repository
+    ->told(["--tree"])
+    ->expect
+    ->toEqual((
+      Some(1),
+      [
+        `yes: a value of .env.local is in the tracked files and the staged changes. ${advice}`,
+        "  the value of KEY in .env.local:",
+        "    made-up/uploads/list.txt, line 2",
+      ],
+    ))
+  })
+  // The staged changes are read with the names of their files: the folder's path is a
+  // "yes" of its own there, as before, and is told as the name of a file.
+  "the name of a committed file in the staged changes, and not where the name is the place"->test(
     () => {
       let repository = repositoryOf(Some(`KEY=${secret}\nUPLOADS=made-up/uploads\n`))
-      repository->commitAll([("made-up/uploads/list.txt", `nothing\n${secret}\n`)])
+      repository->commitAll([("made-up/uploads/list.txt", "nothing\n")])
+      repository->stage("made-up/uploads/list.txt", `nothing\n${secret}\n`)
       repository
-      ->told(["--tree"])
+      ->told([])
+      ->expect
+      ->toEqual((
+        Some(1),
+        [
+          `yes: a value of .env.local is in the staged changes. ${advice}`,
+          "  the value of KEY in .env.local:",
+          "    staged: made-up/uploads/list.txt, line 2",
+          "  the value of UPLOADS in .env.local:",
+          "    staged: the name of a file, which is not shown",
+        ],
+      ))
+    },
+  )
+  // A name that is not committed yet is on its way out with the change: a value in it is
+  // not published, and the name is not shown.
+  "not the name of a file the staged changes bring in, when a value is in it"->test(() => {
+    let repository = repositoryOf(Some(`KEY=${secret}\nUPLOADS=made-up/uploads\n`))
+    repository->stage("made-up/uploads/new.txt", `${secret}\n`)
+    repository
+    ->told([])
+    ->expect
+    ->toEqual((
+      Some(1),
+      [
+        `yes: a value of .env.local is in the staged changes. ${advice}`,
+        "  the value of KEY in .env.local:",
+        "    staged: a new file whose name is not shown: the value of UPLOADS in .env.local is in it, line 1",
+        "  the value of UPLOADS in .env.local:",
+        "    staged: the name of a file, which is not shown",
+      ],
+    ))
+  })
+  "the name of a file the staged changes bring in, when no value is in it"->test(() => {
+    let repository = repositoryOf(Some(`KEY=${secret}\nUPLOADS=made-up/uploads\n`))
+    repository->stage("made-up/other/new.txt", `${secret}\n`)
+    repository
+    ->told([])
+    ->expect
+    ->toEqual((
+      Some(1),
+      [
+        `yes: a value of .env.local is in the staged changes. ${advice}`,
+        "  the value of KEY in .env.local:",
+        "    staged: made-up/other/new.txt, line 1",
+      ],
+    ))
+  })
+})
+
+// A file named after a value: the name is the value but for a folder and an ending, and
+// whoever reads the name can guess it. Whether the name is shown goes by whether it is
+// committed, not by how much of it the value is: a committed name is in the repository
+// with the value in it, and the lines add nothing to it, since they never say that a
+// value is in a name they show, nor which part. A name that is not committed is never
+// shown with a value in it, however little of it the value is.
+"check-secrets, a file named after a value"->describe(() => {
+  let name = `keys/${secret}.txt`
+  let values = () => repositoryOf(Some(`KEY=${secret}\nOTHER=${second}\n`))
+  let unnamed = "a new file whose name is not shown: the value of KEY in .env.local is in it, line 1"
+  "is shown by its name when it is committed: the name is in the repository already"->test(() => {
+    let repository = values()
+    repository->commitAll([(name, `${second}\n`)])
+    repository
+    ->told(["--tree"])
+    ->expect
+    ->toEqual((
+      Some(1),
+      [
+        `yes: a value of .env.local is in the tracked files and the staged changes. ${advice}`,
+        "  the value of OTHER in .env.local:",
+        `    ${name}, line 1`,
+      ],
+    ))
+  })
+  "is not shown by its name while it is only staged, and the value is nowhere in the output"->test(
+    () => {
+      let repository = values()
+      repository->stage(name, `${second}\n`)
+      let {status, output} = repository->check([])
+      (status, output->String.trim->String.split("\n"), output->String.includes(secret))
+      ->expect
+      ->toEqual((
+        Some(1),
+        [
+          `yes: a value of .env.local is in the staged changes. ${advice}`,
+          "  the value of KEY in .env.local:",
+          "    staged: the name of a file, which is not shown",
+          "  the value of OTHER in .env.local:",
+          `    staged: ${unnamed}`,
+        ],
+        false,
+      ))
+    },
+  )
+  "is not shown as a tracked file either, while the last commit has no file of that name"->test(
+    () => {
+      let repository = values()
+      repository->stage(name, `${second}\n`)
+      let {status, output} = repository->check(["--tree"])
+      (status, output->String.trim->String.split("\n"), output->String.includes(secret))
       ->expect
       ->toEqual((
         Some(1),
         [
           `yes: a value of .env.local is in the tracked files and the staged changes. ${advice}`,
           "  the value of KEY in .env.local:",
-          "    a file whose name is not shown: the value of UPLOADS in .env.local is in it, line 2",
+          "    staged: the name of a file, which is not shown",
+          "  the value of OTHER in .env.local:",
+          `    ${unnamed}`,
+          `    staged: ${unnamed}`,
         ],
+        false,
       ))
     },
   )
+  // git add -N: tracked, in no commit, and not in the staged changes.
+  "is not shown when it is only marked to be added"->test(() => {
+    let repository = values()
+    repository->write(name, `${second}\n`)
+    repository->git(["add", "-N", name])
+    let {status, output} = repository->check(["--tree"])
+    (status, output->String.trim->String.split("\n"), output->String.includes(secret))
+    ->expect
+    ->toEqual((
+      Some(1),
+      [
+        `yes: a value of .env.local is in the tracked files and the staged changes. ${advice}`,
+        "  the value of OTHER in .env.local:",
+        `    ${unnamed}`,
+      ],
+      false,
+    ))
+  })
+  // Two commits: the first brings the file in, the second puts another value into it.
+  let history = () => {
+    let repository = values()
+    repository->commitAll([(name, "nothing\n")])
+    repository->commitAll([(name, `${second}\n`)])
+    repository
+  }
+  "is not shown in a commit of the range that brought it in, nor in a later one"->test(() => {
+    let repository = history()
+    let {status, output} = repository->check(["--commits", "HEAD~2..HEAD"])
+    (status, output->String.trim->String.split("\n"), output->String.includes(secret))
+    ->expect
+    ->toEqual((
+      Some(1),
+      [
+        `yes: a value of .env.local is in the 2 commits of HEAD~2..HEAD. ${advice}`,
+        "  the value of KEY in .env.local:",
+        `    commit ${repository->short("HEAD~1")}: the name of a file, which is not shown`,
+        "    and 1 other commit of the range",
+        "  the value of OTHER in .env.local:",
+        `    commit ${repository->short("HEAD")}: ${unnamed}`,
+      ],
+      false,
+    ))
+  })
+  "is shown in a commit of a range that begins after the commit that brought it in"->test(() => {
+    let repository = history()
+    let commit = repository->short("HEAD")
+    repository
+    ->told(["--commits", "HEAD~1..HEAD"])
+    ->expect
+    ->toEqual((
+      Some(1),
+      [
+        `yes: a value of .env.local is in the 1 commit of HEAD~1..HEAD. ${advice}`,
+        "  the value of KEY in .env.local:",
+        `    commit ${commit}: the name of a file, which is not shown`,
+        "  the value of OTHER in .env.local:",
+        `    commit ${commit}: ${name}, line 1`,
+      ],
+    ))
+  })
+})
+
+"check-secrets, what else a yes shows of a name, and what it does not"->describe(() => {
   "not the name of a variable that another variable has as its value"->test(() => {
     let repository = repositoryOf(Some(`POINTER=LONG_VARIABLE\nLONG_VARIABLE_NAME=${secret}\n`))
     repository->stage("config.js", `const key = "${secret}";\n`)
@@ -692,6 +879,7 @@ let first = (files, {what}) => `yes: a value of ${files} is in ${what}. ${advice
   let disk = (path, line): CheckSecrets_Places.place => {
     from: Disk,
     path: Some(path),
+    added: false,
     spot: Line(line),
   }
   "what the parser and the shell read of one variable in two ways is one value"->test(() => {
@@ -765,7 +953,7 @@ let first = (files, {what}) => `yes: a value of ${files} is in ${what}. ${advice
   })
   "the places that are not listed are counted, and the commits beside the first"->test(() => {
     {
-      places: [{from: Commit("1111111"), path: Some("config.js"), spot: Line(2)}],
+      places: [{from: Commit("1111111"), path: Some("config.js"), added: false, spot: Line(2)}],
       more: 31,
       others: 12,
     }
@@ -779,7 +967,7 @@ let first = (files, {what}) => `yes: a value of ${files} is in ${what}. ${advice
     ])
   })
   "a place git wrote outside the lines of a file is told as that"->test(() => {
-    {places: [{from: Staged, path: None, spot: Other}], more: 0, others: 0}
+    {places: [{from: Staged, path: None, added: false, spot: Other}], more: 0, others: 0}
     ->lines
     ->expect
     ->toEqual([
@@ -788,7 +976,7 @@ let first = (files, {what}) => `yes: a value of ${files} is in ${what}. ${advice
     ])
   })
   "a file git did not name, and a commit it did not name, are told as that"->test(() => {
-    {places: [{from: Commit(""), path: None, spot: Line(3)}], more: 0, others: 0}
+    {places: [{from: Commit(""), path: None, added: false, spot: Line(3)}], more: 0, others: 0}
     ->lines
     ->expect
     ->toEqual([
@@ -796,12 +984,40 @@ let first = (files, {what}) => `yes: a value of ${files} is in ${what}. ${advice
       "    a commit git did not name: a file git did not name, line 3",
     ])
   })
+  "the name of a file that is committed, with a value in it, is shown as it is"->test(() => {
+    {places: [disk(`keys/${secret}.txt`, 1)], more: 0, others: 0}
+    ->lines
+    ->expect
+    ->toEqual(["  the value of KEY in .env.local:", `    keys/${secret}.txt, line 1`])
+  })
+  "the name of a file that is not committed yet, with a value in it, is not shown"->test(() => {
+    {places: [{...disk(`keys/${secret}.txt`, 1), added: true}], more: 0, others: 0}
+    ->lines
+    ->expect
+    ->toEqual([
+      "  the value of KEY in .env.local:",
+      "    a new file whose name is not shown: the value of KEY in .env.local is in it, line 1",
+    ])
+  })
+  "the name of a file that is not committed yet, with no value in it, is shown"->test(() => {
+    {places: [{...disk("keys/made-up.txt", 1), added: true}], more: 0, others: 0}
+    ->lines
+    ->expect
+    ->toEqual(["  the value of KEY in .env.local:", "    keys/made-up.txt, line 1"])
+  })
   "not the name of a commit that has a value in it"->test(() => {
     [(".env.local", [variable("KEY", "1111111abc")])]
     ->CheckSecrets_Report.targetsOf
     ->CheckSecrets_Report.linesOf([
       {
-        places: [{from: Commit("1111111abcdef"), path: Some("config.js"), spot: Line(2)}],
+        places: [
+          {
+            from: Commit("1111111abcdef"),
+            path: Some("config.js"),
+            added: false,
+            spot: Line(2),
+          },
+        ],
         more: 0,
         others: 0,
       },

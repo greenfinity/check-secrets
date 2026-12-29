@@ -19,15 +19,28 @@
 //   - at most `most` places, the first ones, in the order they were read: the tracked
 //     files by their names, then the staged changes; then a line that counts the others.
 //
-// Never a value: not whole, not a part of it, not its length, not the line of an env
-// file or of a tracked file that holds it. What is shown beside the words of the report
-// are names: of env files, as the first line has them; of variables; of tracked files;
-// of commits. A name of a variable, of a tracked file or of a commit that has a value in
-// it which is looked for, whichever value, is not shown either: a file named after a
-// key, a file in a folder whose path an env file has, a variable whose name another
-// variable has as its value. The report says that there is such a name, and of a file
-// which variable has the value that is in it. A name is shown without the characters
-// that could end a line.
+// Never a value of its own accord: not whole, not a part of it, not its length, not the
+// line of an env file or of a tracked file that holds it. What is shown beside the words
+// of the report are names: of env files, as the first line has them; of variables; of
+// tracked files; of commits. Which of them are shown when a value that is looked for,
+// whichever value, is in the name:
+//   - The name of a file that is committed already is shown as it is. It is in the
+//     repository for all who have the repository to see, and showing it publishes
+//     nothing: a setting that is no secret (a folder, a host, the name of a database) is
+//     in the names of the very files a person has to look at. The report never says
+//     which part of a name is a value.
+//   - Not shown is the name of a file where the value that is reported is in the name
+//     itself: "the name of a file, which is not shown".
+//   - Not shown is the name of a file that is not committed yet (`added` of a place:
+//     new in the staged changes or in a commit of the range, or tracked and not in the
+//     last commit) when a value is in it: that name is on its way out with what is looked
+//     at, and a value in it is not published yet. The report says which variable has the
+//     value that is in it.
+//   - Not shown is the name of a variable with a value in it, a variable whose name
+//     another variable has as its value: it comes from an env file, of which nothing is
+//     public. Nor the short name of a commit with a value in it: the commits of a range
+//     are what is about to be pushed.
+// A name is shown without the characters that could end a line.
 //
 // The report is made after the answer, and decides nothing (CheckSecrets_Places). When
 // it cannot be made, it says so in one line, and the answer stands.
@@ -144,17 +157,19 @@ type row = {place: CheckSecrets_Places.place, numbers: array<int>}
     | Commit(commit) => `${commit->commitOf(~values)}: `
     }
 
-  // A tracked file by its name. One whose name has a value in it is told by the
-  // variable that has that value.
-  let fileOf = (path, ~targets, ~values) =>
+  // A tracked file by its name. One whose name is not committed yet and has a value in
+  // it is told by the variable that has that value; one whose name is committed already
+  // is shown, whatever is in it.
+  let fileOf = (path, ~added, ~targets, ~values) =>
     switch path {
-    | Some(path) =>
+    | Some(path) if added =>
       switch targets->Array.find(({values}) =>
         values->Array.some(value => path->String.includes(value))
       ) {
-      | Some(target) => `a file whose name is not shown: ${target->named(~values)} is in it`
+      | Some(target) => `a new file whose name is not shown: ${target->named(~values)} is in it`
       | None => path->plain
       }
+    | Some(path) => path->plain
     | None => "a file git did not name"
     }
 
@@ -187,8 +202,8 @@ type row = {place: CheckSecrets_Places.place, numbers: array<int>}
       ->Array.map(number => number->Int.toString)
       ->Array.join(", ")}`
 
-  let rowLine = ({place: {from, path, spot}, numbers}, ~targets, ~values) => {
-    let file = () => path->fileOf(~targets, ~values)
+  let rowLine = ({place: {from, path, added, spot}, numbers}, ~targets, ~values) => {
+    let file = () => path->fileOf(~added, ~targets, ~values)
     let one = numbers->Array.length == 1
     `    ${from->fromOf(~values)}${switch spot {
       | Line(_) => `${file()}, ${numbers->numbered}`

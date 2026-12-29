@@ -31,6 +31,23 @@ let stagedOnceMore = (root, search, ~environment) =>
     ~environment,
   )
 
+// The tracked files that the last commit does not have: staged for their first commit, or
+// marked to be added (git add -N). Their names are not committed yet.
+let added = (root, ~environment) =>
+  CheckSecrets_Git.output(
+    root,
+    [
+      "diff",
+      "--cached",
+      "--name-only",
+      "--diff-filter=A",
+      "--no-renames",
+      "--ita-visible-in-index",
+      "-z",
+    ],
+    ~environment,
+  )->Result.map(names => names->String.split("\u0000")->Array.filter(name => name != ""))
+
 // Every tracked file as it is on disk, each given to `visit` by its name.
 let tracked = (root, ~environment, visit) =>
   CheckSecrets_Git.output(root, ["ls-files", "-z"], ~environment)->Result.flatMap(names => {
@@ -90,16 +107,24 @@ let commits = async (root, range, search, ~environment) =>
     }
   }
 
-// The commits of a range once more, for the places of a "yes": the oldest first, each
-// under a short name, and written in git's own form of a commit, whatever the
-// configuration says of that (format.pretty).
+// The commits of a range once more, for the places of a "yes": the oldest first and none
+// before a commit it was made of (--reverse --topo-order), each under a short name, and
+// written in git's own form of a commit, whatever the configuration says of that
+// (format.pretty).
 let commitsOnceMore = (root, range, search, ~environment) =>
   CheckSecrets_Git.feed(
     root,
     ["log", "-p", "-m"]
     ->Array.concat(diffOptions)
     ->Array.concat(namedByDefault)
-    ->Array.concat(["--reverse", "--abbrev-commit", "--format=medium", "--end-of-options", range]),
+    ->Array.concat([
+      "--reverse",
+      "--topo-order",
+      "--abbrev-commit",
+      "--format=medium",
+      "--end-of-options",
+      range,
+    ]),
     search,
     ~environment,
   )

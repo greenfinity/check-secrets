@@ -46,7 +46,13 @@ type from =
   // What git shows of this commit.
   | Commit(string)
 
-type place = {from: from, path: option<string>, spot: spot}
+// A place: what was read, the file by its path, and what of it. `added`: the name of the
+// file is not committed yet. The staged changes or the commit bring the file in, a commit
+// read before it in the range did, or, of a tracked file on disk, the last commit has no
+// file of that name. Such a name is on its way out with what is looked at, and is not
+// shown when a value is in it (CheckSecrets_Report); a name that is committed already is
+// shown as it is.
+type place = {from: from, path: option<string>, added: bool, spot: spot}
 
 // What was found of one value: the first places, how many more there are, and, of a
 // range of commits, how many commits have it beside the first.
@@ -170,8 +176,9 @@ let found = places =>
 )
 
 // The places of the values in a tracked file as it is on disk: its lines, counted from 1.
-// A value of several lines is at the line it starts in.
-let inFile = (places, ~path, bytes) =>
+// A value of several lines is at the line it starts in. `added`: the last commit has no
+// file of this name.
+let inFile = (places, ~path, ~added, bytes) =>
   switch bytes->matchesIn(places.needles) {
   | [] => ()
   | matches =>
@@ -187,21 +194,25 @@ let inFile = (places, ~path, bytes) =>
         | _ => ()
         }
       count()
-      places->add(group, {from: Disk, path: Some(path), spot: Line(line.contents)})
+      places->add(group, {from: Disk, path: Some(path), added, spot: Line(line.contents)})
     })
   }
 
 // The places of the values in every tracked file as it is on disk.
-let inTree = (places, root, ~environment) => {
-  // git lists a file once for each version it has of it in a merge that is not finished.
-  let last = ref(None)
-  root->CheckSecrets_Modes.tracked(~environment, (path, bytes) =>
-    if last.contents != Some(path) {
-      last := Some(path)
-      places->inFile(~path, bytes)
-    }
-  )
-}
+let inTree = (places, root, ~environment) =>
+  root
+  ->CheckSecrets_Modes.added(~environment)
+  ->Result.flatMap(added => {
+    let added = added->Set.fromArray
+    // git lists a file once for each version it has of it in a merge that is not finished.
+    let last = ref(None)
+    root->CheckSecrets_Modes.tracked(~environment, (path, bytes) =>
+      if last.contents != Some(path) {
+        last := Some(path)
+        places->inFile(~path, ~added=added->Set.has(path), bytes)
+      }
+    )
+  })
 
 // Where in what git writes a line is.
 type zone =
@@ -220,6 +231,11 @@ type state = {
   mutable zone: zone,
   mutable commit: option<string>,
   mutable path: option<string>,
+  // The change brings the file in (new file mode), or one read before it did: its name
+  // is not committed yet.
+  mutable added: bool,
+  // The names of the files that the changes read so far brought in.
+  brought: Set.t<string>,
   // The numbers of the next line, in the version before the change and in the one it
   // makes, and how many lines of each the run still has.
   mutable old: int,
@@ -287,6 +303,18 @@ type state = {
     name->String.startsWith(prefix) ? Some(name->String.slice(~start=prefix->String.length)) : None
   }
 
+  // Takes the name of the file whose changes are read. A name that a commit read before
+  // brought in is not committed yet either: the commits of a range are read from the
+  // oldest on.
+  let name = (state, path) => {
+    state.path = Some(path)
+    if state.added {
+      state.brought->Set.add(path)
+    } else if state.brought->Set.has(path) {
+      state.added = true
+    }
+  }
+
   // What a line of git's is, from the lines before it. `log`: the lines are those of
   // git log, with commits in them.
   let read = (state, bytes, ~start, ~end_, ~log) => {
@@ -327,6 +355,7 @@ type state = {
         Head
       } else if text->String.startsWith("diff --") {
         state.path = None
+        state.added = false
         state.zone = File
         Name
       } else {
@@ -342,15 +371,19 @@ type state = {
           state.zone = File
           if text->String.startsWith("--- ") {
             if state.path == None {
-              state.path = bytes->pathOf(~start=start + 4, ~end_, ~prefix="a/")
+              bytes
+              ->pathOf(~start=start + 4, ~end_, ~prefix="a/")
+              ->Option.forEach(path => state->name(path))
             }
             Name
           } else if text->String.startsWith("+++ ") {
-            switch bytes->pathOf(~start=start + 4, ~end_, ~prefix="b/") {
-            | Some(path) => state.path = Some(path)
-            | None => ()
-            }
+            bytes
+            ->pathOf(~start=start + 4, ~end_, ~prefix="b/")
+            ->Option.forEach(path => state->name(path))
             Name
+          } else if text->String.startsWith("new file mode ") {
+            state.added = true
+            Other
           } else {
             switch hunk->RegExp.exec(text) {
             | Some(result) =>
@@ -379,6 +412,8 @@ let reader = (places, ~log): CheckSecrets_Searcher.t => {
     zone: Top,
     commit: None,
     path: None,
+    added: false,
+    brought: Set.make(),
     old: 0,
     new_: 0,
     oldLeft: 0,
@@ -393,14 +428,16 @@ let reader = (places, ~log): CheckSecrets_Searcher.t => {
     let rec take = (next, ~spot, ~end_) =>
       switch matches->Array.get(next) {
       | Some((at, group)) if at <= end_ =>
+        let path = switch spot {
+        | Line(_) | Kept(_) | Removed(_) | Above(_) => state.path
+        | Name | Message | Head | Other => None
+        }
         places->add(
           group,
           {
             from: log ? Commit(state.commit->Option.getOr("")) : Staged,
-            path: switch spot {
-            | Line(_) | Kept(_) | Removed(_) | Above(_) => state.path
-            | Name | Message | Head | Other => None
-            },
+            path,
+            added: path != None && state.added,
             spot,
           },
         )

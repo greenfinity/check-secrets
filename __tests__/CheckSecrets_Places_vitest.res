@@ -32,7 +32,13 @@ let read = (~log=false, ~pieces=1 << 20, ~most=10, ~values=[[secret]], text) => 
 let placesOf = found =>
   found->Array.get(0)->Option.mapOr([], ({places}: CheckSecrets_Places.found) => places)
 
-let staged = (path, spot): CheckSecrets_Places.place => {from: Staged, path: Some(path), spot}
+// A place in the staged changes. `added`: the changes bring the file in.
+let staged = (~added=false, path, spot): CheckSecrets_Places.place => {
+  from: Staged,
+  path: Some(path),
+  added,
+  spot,
+}
 
 // The changes of one file as git writes them: a line added, one left, one taken out.
 let changes = `diff --git a/config.js b/config.js
@@ -62,7 +68,7 @@ index 0000000..2222222
     ->read
     ->placesOf
     ->expect
-    ->toEqual([staged("config.js", Line(2))])
+    ->toEqual([staged("config.js", Line(2), ~added=true)])
   })
   "a line taken out by its number before, an added and an unchanged one by theirs after"->test(
     () => {
@@ -149,7 +155,7 @@ index 1111111..2222222 100644
     ->read(~log=true)
     ->placesOf
     ->expect
-    ->toEqual([{from: Commit("1111111"), path: Some("notes.txt"), spot: Line(4)}])
+    ->toEqual([{from: Commit("1111111"), path: Some("notes.txt"), added: false, spot: Line(4)}])
   })
   "a second run of lines of the same file, counted from its own numbers"->test(() => {
     `diff --git a/long.txt b/long.txt
@@ -216,7 +222,10 @@ index 0000000..2222222
     ->read(~values=[[secret], [second]])
     ->Array.map(({places}) => places)
     ->expect
-    ->toEqual([[staged("both.txt", Line(1))], [staged("both.txt", Line(1))]])
+    ->toEqual([
+      [staged("both.txt", Line(1), ~added=true)],
+      [staged("both.txt", Line(1), ~added=true)],
+    ])
   })
   "the values of one group together, each place once"->test(() => {
     `diff --git a/both.txt b/both.txt
@@ -231,7 +240,7 @@ index 0000000..2222222
     ->read(~values=[[secret, second]])
     ->placesOf
     ->expect
-    ->toEqual([staged("both.txt", Line(1)), staged("both.txt", Line(2))])
+    ->toEqual([staged("both.txt", Line(1), ~added=true), staged("both.txt", Line(2), ~added=true)])
   })
 })
 
@@ -273,7 +282,7 @@ index 0000000..e69de29
     ->read
     ->placesOf
     ->expect
-    ->toEqual([{from: Staged, path: None, spot: Name}])
+    ->toEqual([{from: Staged, path: None, added: false, spot: Name}])
   })
 })
 
@@ -342,13 +351,49 @@ index 4444444..7777777 100644
 `
 
 "check-secrets, the places of a value in the commits git writes"->describe(() => {
-  let commit = (commit, path, spot): CheckSecrets_Places.place => {from: Commit(commit), path, spot}
+  let commit = (~added=false, commit, path, spot): CheckSecrets_Places.place => {
+    from: Commit(commit),
+    path,
+    added,
+    spot,
+  }
   "the places of the first commit that has it, and the other commits counted"->test(() => {
     log
     ->read(~log=true)
     ->expect
-    ->toEqual([{places: [commit("1111111", Some("config.js"), Line(2))], more: 0, others: 2}])
+    ->toEqual([
+      {
+        places: [commit("1111111", Some("config.js"), Line(2), ~added=true)],
+        more: 0,
+        others: 2,
+      },
+    ])
   })
+  // The commits are read from the oldest on: what one of them brought in is not
+  // committed before the range, whichever commit of the range shows it.
+  "the name of a file as not committed yet in a commit after the one that brought it in"->test(
+    () => {
+      log
+      ->read(~log=true, ~values=[["export {key};"]])
+      ->expect
+      ->toEqual([
+        {
+          places: [commit("3333333", Some("config.js"), Line(3), ~added=true)],
+          more: 0,
+          others: 1,
+        },
+      ])
+    },
+  )
+  "the name of a file as committed already where no commit that was read brought it in"->test(
+    () => {
+      log
+      ->String.slice(~start=log->String.indexOf("commit 6666666"))
+      ->read(~log=true)
+      ->expect
+      ->toEqual([{places: [commit("6666666", Some("config.js"), Removed(2))], more: 0, others: 0}])
+    },
+  )
   "the message of a commit, and the lines above it"->test(() => {
     log
     ->read(~log=true, ~values=[[second], ["tester-made-up@example.invalid"]])
@@ -374,12 +419,17 @@ index 4444444..7777777 100644
 "check-secrets, the places of a value in a tracked file"->describe(() => {
   let inFile = (~most=10, text) => {
     let places = CheckSecrets_Places.make([[secret]], ~most)
-    places->CheckSecrets_Places.inFile(~path="notes.txt", text->NodeJs.Buffer.fromString)
+    places->CheckSecrets_Places.inFile(
+      ~path="notes.txt",
+      ~added=false,
+      text->NodeJs.Buffer.fromString,
+    )
     places->CheckSecrets_Places.found
   }
   let disk = (line): CheckSecrets_Places.place => {
     from: Disk,
     path: Some("notes.txt"),
+    added: false,
     spot: Line(line),
   }
   "its lines, counted from 1"->test(() => {
