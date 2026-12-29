@@ -31,23 +31,6 @@ let stagedOnceMore = (root, search, ~environment) =>
     ~environment,
   )
 
-// The tracked files that the last commit does not have: staged for their first commit, or
-// marked to be added (git add -N). Their names are not committed yet.
-let added = (root, ~environment) =>
-  CheckSecrets_Git.output(
-    root,
-    [
-      "diff",
-      "--cached",
-      "--name-only",
-      "--diff-filter=A",
-      "--no-renames",
-      "--ita-visible-in-index",
-      "-z",
-    ],
-    ~environment,
-  )->Result.map(names => names->String.split("\u0000")->Array.filter(name => name != ""))
-
 // Every tracked file as it is on disk, each given to `visit` by its name.
 let tracked = (root, ~environment, visit) =>
   CheckSecrets_Git.output(root, ["ls-files", "-z"], ~environment)->Result.flatMap(names => {
@@ -107,10 +90,16 @@ let commits = async (root, range, search, ~environment) =>
     }
   }
 
-// The commits of a range once more, for the places of a "yes": the oldest first and none
-// before a commit it was made of (--reverse --topo-order), each under a short name, and
-// written in git's own form of a commit, whatever the configuration says of that
-// (format.pretty).
+// The commits of a range once more, for the places of a "yes". What is asked for beside
+// what the search read:
+//   - the oldest first, and none before a commit it was made of (--reverse
+//     --topo-order): the first commit that has a value is then the one that brought it
+//     in, where a commit of the range did;
+//   - git's own form of a commit, whatever the configuration says of that
+//     (format.pretty): the fuller one, which has all that the form of the search has
+//     when nothing is configured, and the notes that form shows (--notes).
+// What the search read and this does not show (another form that is configured, the
+// marks before the names of files) is told without a place (CheckSecrets_Report).
 let commitsOnceMore = (root, range, search, ~environment) =>
   CheckSecrets_Git.feed(
     root,
@@ -120,11 +109,49 @@ let commitsOnceMore = (root, range, search, ~environment) =>
     ->Array.concat([
       "--reverse",
       "--topo-order",
-      "--abbrev-commit",
-      "--format=medium",
+      "--format=fuller",
+      "--notes",
       "--end-of-options",
       range,
     ]),
     search,
     ~environment,
   )
+
+// The commits a range leaves out and is made of: those before it, which are not what is
+// about to be pushed. None when the range goes back to the first commit of all.
+let boundaries = (root, range, ~environment) =>
+  CheckSecrets_Git.output(
+    root,
+    ["rev-list", "--boundary", "--end-of-options", range],
+    ~environment,
+  )->Result.map(commits =>
+    commits
+    ->String.split("\n")
+    ->Array.filterMap(line =>
+      line->String.startsWith("-") ? Some(line->String.slice(~start=1)) : None
+    )
+  )
+
+%%private(let commitName = /^[0-9a-f]{7,64}$/)
+
+// The short names git gives these commits, in their order. The commits are given by the
+// names git wrote them under, of letters and digits: anything else is not asked.
+let shortNames = (root, commits, ~environment) =>
+  if commits == [] {
+    Ok([])
+  } else if !(commits->Array.every(commit => commitName->RegExp.test(commit))) {
+    Error("a commit has a name that is none of git's")
+  } else {
+    CheckSecrets_Git.output(
+      root,
+      ["rev-list", "--no-walk=unsorted", "--abbrev-commit"]->Array.concat(commits),
+      ~environment,
+    )
+    ->Result.map(names => names->String.trim->String.split("\n"))
+    ->Result.flatMap(names =>
+      names->Array.length == commits->Array.length
+        ? Ok(names)
+        : Error("git did not name every commit")
+    )
+  }

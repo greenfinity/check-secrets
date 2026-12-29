@@ -31,13 +31,16 @@
 
 // An env file that was read: as an answer names it, the values to look for of it, and
 // those of its values that are not looked for because they are published: an env file
-// that is committed on purpose has them. `named` are the values to look for once more,
-// each with what tells it (CheckSecrets_Values): what a "yes" names a value by.
+// that is committed on purpose has them. `named` and `staged` are the values to look for
+// once more, each with what tells it (CheckSecrets_Values): what a "yes" names a value
+// by. `named`: those of the file on disk; `staged`: those of the staged version of a
+// tracked file, which can be others.
 type read = {
   name: string,
   values: array<string>,
   published: array<string>,
   named: array<CheckSecrets_Values.named>,
+  staged: array<CheckSecrets_Values.named>,
 }
 
 %%private(
@@ -201,12 +204,24 @@ type read = {
   let apart = (values: array<CheckSecrets_Values.named>, ~published) =>
     values->Array.partition(({value}) => !(published->Set.has(value->plain)))
 
-  // An env file that is read, of its values to look for and of its published ones.
-  let readAs = (name, values: array<CheckSecrets_Values.named>, ~published) => {
+  // An env file that is read: of its values to look for and its published ones, and of
+  // the values of the file on disk and of the staged version, of which those to look for
+  // are kept.
+  let readAs = (
     name,
-    values: values->Array.map(({value}) => value),
-    published: published->Array.map(({value}: CheckSecrets_Values.named) => value),
-    named: values,
+    (values: array<CheckSecrets_Values.named>, leftOut),
+    ~disk,
+    ~staged,
+    ~published,
+  ) => {
+    let kept = values => values->apart(~published)->Pair.first
+    {
+      name,
+      values: values->Array.map(({value}) => value),
+      published: leftOut->Array.map(({value}: CheckSecrets_Values.named) => value),
+      named: disk->kept,
+      staged: staged->kept,
+    }
   }
 
   // The names git is asked the versions of a tracked env file by: the staged one, and
@@ -262,16 +277,15 @@ type read = {
     }
     root
     ->onDisk(path, ~noFile=["ENOENT", "EISDIR"])
-    ->Result.flatMap(disk =>
-      staged->Result.map(staged => disk->Option.getOr([])->Array.concat(staged))
-    )
-    ->Result.map(values => {
-      let (values, published) = values->apart(~published)
-      switch (file->committed(~version), values) {
-      | (Some(_), []) => None
-      | (Some(_), values) => Some(path->CheckSecrets_Files.changesOf->readAs(values, ~published))
+    ->Result.flatMap(disk => staged->Result.map(staged => (disk->Option.getOr([]), staged)))
+    ->Result.map(((disk, staged)) => {
+      let read = disk->Array.concat(staged)->apart(~published)
+      switch (file->committed(~version), read) {
+      | (Some(_), ([], _)) => None
+      | (Some(_), read) =>
+        Some(path->CheckSecrets_Files.changesOf->readAs(read, ~disk, ~staged, ~published))
       // No such file in the last commit, or one that is there by mistake: read whole.
-      | (None, values) => Some(path->readAs(values, ~published))
+      | (None, read) => Some(path->readAs(read, ~disk, ~staged, ~published))
       }
     })
   }
@@ -284,11 +298,11 @@ type read = {
     root
     ->onDisk(path, ~noFile=["EISDIR"])
     ->Result.map(values =>
-      values->Option.flatMap(values => {
-        let (values, published) = values->apart(~published)
-        switch (read, values) {
-        | (NotPublished, []) => None
-        | _ => Some(path->readAs(values, ~published))
+      values->Option.flatMap(disk => {
+        let apart = disk->apart(~published)
+        switch (read, apart) {
+        | (NotPublished, ([], _)) => None
+        | _ => Some(path->readAs(apart, ~disk, ~staged=[], ~published))
         }
       })
     )

@@ -1,15 +1,18 @@
 // Where a value is: what a "yes" tells below its first line (CheckSecrets_Report).
 //
 // The answer is given before any of this runs. The search (CheckSecrets_Searcher) says
-// that a value is there and nothing more, and what it said stands. Only after a "yes" the
-// same things are read a second time here, the tracked files, the staged changes or the
-// commits, and the places of each value are taken down: a file and a line, never the
+// which values are there and nothing more, and what it said stands. Only after a "yes"
+// the same things are read a second time here, the tracked files, the staged changes or
+// the commits, and the places of each value are taken down: a file and a line, never the
 // text of the line. A "no" costs nothing of it. What this second look finds or misses
-// changes no answer and no status: it can only leave a place unnamed.
+// changes no answer and no status: it can only leave a place unnamed. It throws nothing,
+// and what it keeps does not grow with what it reads.
 //
 // A place is one line of one file, or one of the few other things git writes: the
-// message of a commit, the name of a file. Of each value the first places are kept, as
-// many as the report shows, and the others are counted.
+// message of a commit, its notes, the name of a file. Of each value the first places are
+// kept, as many as the report shows, and the others are counted. Whether the name of a
+// file may be shown is not decided here, and not read out of what git writes of the
+// changes: the report asks git.
 //
 // The changes are read as git writes them, a diff: `+` before a line the change adds,
 // `-` before one it takes out, a space before a line it leaves as it is and shows beside
@@ -32,6 +35,8 @@ type spot =
   | Name
   // The message of a commit.
   | Message
+  // A note of a commit, which git shows below its message.
+  | Notes
   // What git writes above the message: the author, the date.
   | Head
   // Anything else git writes.
@@ -43,32 +48,28 @@ type from =
   | Disk
   // The staged changes.
   | Staged
-  // What git shows of this commit.
+  // What git shows of this commit, by the name git writes it under.
   | Commit(string)
 
-// A place: what was read, the file by its path, and what of it. `added`: the name of the
-// file is not committed yet. The staged changes or the commit bring the file in, a commit
-// read before it in the range did, or, of a tracked file on disk, the last commit has no
-// file of that name. Such a name is on its way out with what is looked at, and is not
-// shown when a value is in it (CheckSecrets_Report); a name that is committed already is
-// shown as it is.
-type place = {from: from, path: option<string>, added: bool, spot: spot}
+// A place: what was read, the file by its path, and what of it. Whether the path may be
+// shown is not said here (CheckSecrets_Report asks git).
+type place = {from: from, path: option<string>, spot: spot}
 
 // What was found of one value: the first places, how many more there are, and, of a
 // range of commits, how many commits have it beside the first.
 type found = {places: array<place>, more: int, others: int}
 
-// What is taken down of one group of values.
+// What is taken down of one group of values. It grows with nothing that is read: the
+// places that are kept are few, and the rest are numbers.
 type entry = {
   mutable places: array<place>,
   mutable count: int,
-  // The place taken down last: two values of one line are one place.
-  mutable last: option<place>,
-  // Of a range of commits: the first commit that has the value, the places taken down
-  // of it, and the commits after it that have it.
+  // Of a range of commits: the first commit that has the value, how many commits after
+  // it have it, and the last of those that was counted. git writes all it shows of a
+  // commit together, so a commit is counted when its name is another than the last.
   mutable first: option<string>,
-  seen: Set.t<string>,
-  others: Set.t<string>,
+  mutable others: int,
+  mutable last: option<string>,
 }
 
 // The places of the values, as they are taken down. The values come in groups: those of
@@ -79,6 +80,8 @@ type t = {
   entries: array<entry>,
   // How many places are kept of a group.
   most: int,
+  // The second look stopped before its end: what was taken down is not all.
+  mutable broken: bool,
 }
 
 let make = (groups, ~most) => {
@@ -88,33 +91,21 @@ let make = (groups, ~most) => {
   entries: groups->Array.map(_ => {
     places: [],
     count: 0,
-    last: None,
     first: None,
-    seen: Set.make(),
-    others: Set.make(),
+    others: 0,
+    last: None,
   }),
   most,
+  broken: false,
 }
 
-%%private(
-  // A place as one text: two places are one when theirs are the same.
-  let keyOf = ({path, spot}) =>
-    `${path->Option.getOr("")}\u0000${switch spot {
-      | Line(line) => `line ${line->Int.toString}`
-      | Kept(line) => `kept ${line->Int.toString}`
-      | Removed(line) => `removed ${line->Int.toString}`
-      | Above(line) => `above ${line->Int.toString}`
-      | Name => "name"
-      | Message => "message"
-      | Head => "head"
-      | Other => "other"
-      }}`
-)
-
-// Takes down a place of the group of this number. Of a range of commits the places of
-// the first commit that has the value are kept, and the commits after it only counted:
-// git shows a merge once for each of its parents, so a place of it can come twice.
-let add = (places, group, place) =>
+// Takes down a place of the group of this number. What reads the places gives each line
+// once for a group, and each name of a file once. Of a range of commits the places of
+// the first commit that has the value are kept, and the commits after it only counted.
+// git shows a merge once for each of its parents (`again`: what is read is a commit that
+// was shown before): a place of it that is kept is not kept twice, but past those that
+// are kept it can be counted once for each parent.
+let add = (places, group, place, ~again=false) =>
   places.entries
   ->Array.get(group)
   ->Option.forEach(entry => {
@@ -130,16 +121,14 @@ let add = (places, group, place) =>
         entry.first = Some(commit)
       }
       if entry.first != Some(commit) {
-        entry.others->Set.add(commit)
-      } else if !(entry.seen->Set.has(place->keyOf)) {
-        entry.seen->Set.add(place->keyOf)
+        if entry.last != Some(commit) {
+          entry.last = Some(commit)
+          entry.others = entry.others + 1
+        }
+      } else if !again || place.spot == Name || !(entry.places->Array.some(kept => kept == place)) {
         take()
       }
-    | Disk | Staged =>
-      if entry.last != Some(place) {
-        entry.last = Some(place)
-        take()
-      }
+    | Disk | Staged => take()
     }
   })
 
@@ -148,7 +137,7 @@ let found = places =>
   places.entries->Array.map(entry => {
     places: entry.places,
     more: entry.count - entry.places->Array.length,
-    others: entry.others->Set.size,
+    others: entry.others,
   })
 
 %%private(
@@ -175,15 +164,16 @@ let found = places =>
   }
 )
 
-// The places of the values in a tracked file as it is on disk: its lines, counted from 1.
-// A value of several lines is at the line it starts in. `added`: the last commit has no
-// file of this name.
-let inFile = (places, ~path, ~added, bytes) =>
+// The places of the values in a tracked file as it is on disk: its lines, counted from 1,
+// each once for a group of values. A value of several lines is at the line it starts in.
+let inFile = (places, ~path, bytes) =>
   switch bytes->matchesIn(places.needles) {
   | [] => ()
   | matches =>
     let line = ref(1)
     let position = ref(0)
+    // The line each group was taken down at last.
+    let taken = Array.make(~length=places.entries->Array.length, 0)
     matches->Array.forEach(((at, group)) => {
       let rec count = () =>
         switch bytes->NodeJs.Buffer.indexOfIntFrom(lineEnd, ~offset=position.contents) {
@@ -194,25 +184,24 @@ let inFile = (places, ~path, ~added, bytes) =>
         | _ => ()
         }
       count()
-      places->add(group, {from: Disk, path: Some(path), added, spot: Line(line.contents)})
+      if taken->Array.get(group) != Some(line.contents) {
+        taken->Array.set(group, line.contents)
+        places->add(group, {from: Disk, path: Some(path), spot: Line(line.contents)})
+      }
     })
   }
 
 // The places of the values in every tracked file as it is on disk.
-let inTree = (places, root, ~environment) =>
-  root
-  ->CheckSecrets_Modes.added(~environment)
-  ->Result.flatMap(added => {
-    let added = added->Set.fromArray
-    // git lists a file once for each version it has of it in a merge that is not finished.
-    let last = ref(None)
-    root->CheckSecrets_Modes.tracked(~environment, (path, bytes) =>
-      if last.contents != Some(path) {
-        last := Some(path)
-        places->inFile(~path, ~added=added->Set.has(path), bytes)
-      }
-    )
-  })
+let inTree = (places, root, ~environment) => {
+  // git lists a file once for each version it has of it in a merge that is not finished.
+  let last = ref(None)
+  root->CheckSecrets_Modes.tracked(~environment, (path, bytes) =>
+    if last.contents != Some(path) {
+      last := Some(path)
+      places->inFile(~path, bytes)
+    }
+  )
+}
 
 // Where in what git writes a line is.
 type zone =
@@ -221,6 +210,8 @@ type zone =
   // The lines of a commit above its message.
   | Head
   | Message
+  // The notes of a commit, below its message.
+  | Notes
   // The changes of a file, outside a run of its lines.
   | File
   // A run of lines of a file, as many as git said above it.
@@ -230,12 +221,17 @@ type zone =
 type state = {
   mutable zone: zone,
   mutable commit: option<string>,
+  // git shows this commit a second time: a merge, once for each of its parents.
+  mutable again: bool,
   mutable path: option<string>,
-  // The change brings the file in (new file mode), or one read before it did: its name
-  // is not committed yet.
-  mutable added: bool,
-  // The names of the files that the changes read so far brought in.
-  brought: Set.t<string>,
+  // The lines that were read, and the files whose changes were: each has a number. A
+  // file whose type changes is shown by git as one that goes and one that comes, under
+  // the same first line: that is one file.
+  mutable line: int,
+  mutable file: int,
+  mutable heading: string,
+  // The commits that were read, a merge once for each time git shows it.
+  mutable commits: int,
   // The numbers of the next line, in the version before the change and in the one it
   // makes, and how many lines of each the run still has.
   mutable old: int,
@@ -303,18 +299,6 @@ type state = {
     name->String.startsWith(prefix) ? Some(name->String.slice(~start=prefix->String.length)) : None
   }
 
-  // Takes the name of the file whose changes are read. A name that a commit read before
-  // brought in is not committed yet either: the commits of a range are read from the
-  // oldest on.
-  let name = (state, path) => {
-    state.path = Some(path)
-    if state.added {
-      state.brought->Set.add(path)
-    } else if state.brought->Set.has(path) {
-      state.added = true
-    }
-  }
-
   // What a line of git's is, from the lines before it. `log`: the lines are those of
   // git log, with commits in them.
   let read = (state, bytes, ~start, ~end_, ~log) => {
@@ -349,13 +333,20 @@ type state = {
     } else {
       let text = bytes->NodeJs.Buffer.subarray(~start, ~end_)->NodeJs.Buffer.toString
       if log && text->String.startsWith("commit ") {
-        state.commit = text->String.split(" ")->Array.get(1)
+        let commit = text->String.split(" ")->Array.get(1)
+        state.again = commit == state.commit
+        state.commit = commit
+        state.commits = state.commits + 1
+        state.heading = ""
         state.path = None
         state.zone = Head
         Head
       } else if text->String.startsWith("diff --") {
         state.path = None
-        state.added = false
+        if text != state.heading {
+          state.heading = text
+          state.file = state.file + 1
+        }
         state.zone = File
         Name
       } else {
@@ -365,25 +356,29 @@ type state = {
             state.zone = Message
           }
           Head
-        | Message => Message
+        | Message =>
+          // git writes the notes below the message, under a line of its own.
+          if text == "Notes:" || text->String.startsWith("Notes (") {
+            state.zone = Notes
+            Notes
+          } else {
+            Message
+          }
+        | Notes => Notes
         | Top => Other
         | File | Hunk =>
           state.zone = File
           if text->String.startsWith("--- ") {
             if state.path == None {
-              bytes
-              ->pathOf(~start=start + 4, ~end_, ~prefix="a/")
-              ->Option.forEach(path => state->name(path))
+              state.path = bytes->pathOf(~start=start + 4, ~end_, ~prefix="a/")
             }
             Name
           } else if text->String.startsWith("+++ ") {
-            bytes
-            ->pathOf(~start=start + 4, ~end_, ~prefix="b/")
-            ->Option.forEach(path => state->name(path))
+            switch bytes->pathOf(~start=start + 4, ~end_, ~prefix="b/") {
+            | Some(path) => state.path = Some(path)
+            | None => ()
+            }
             Name
-          } else if text->String.startsWith("new file mode ") {
-            state.added = true
-            Other
           } else {
             switch hunk->RegExp.exec(text) {
             | Some(result) =>
@@ -404,43 +399,76 @@ type state = {
   }
 )
 
+// A line of git's that has not ended is kept until it does: one longer than this is not,
+// and the second look stops there.
+let longest = 1 << 27
+
 // Takes down the places of the values in what git writes of the staged changes, or with
 // `log` of the commits of a range. It is fed as the search is, piece by piece
-// (CheckSecrets_Git.feed), and is told with `cut` that this was all.
+// (CheckSecrets_Git.feed), and is told with `cut` that this was all. It throws nothing:
+// what goes wrong while it reads ends the reading, and `broken` says so.
 let reader = (places, ~log): CheckSecrets_Searcher.t => {
   let state = {
     zone: Top,
     commit: None,
+    again: false,
     path: None,
-    added: false,
-    brought: Set.make(),
+    line: 0,
+    file: 0,
+    heading: "",
+    commits: 0,
     old: 0,
     new_: 0,
     oldLeft: 0,
     newLeft: 0,
   }
-  // The pieces of a line that has not ended yet.
+  // Where each group was taken down at last, by the kind of place: a line is one place
+  // of a group however many of its values are in it; so is the name of a file, which git
+  // writes in more than one line; and so are the message of a commit, its notes and the
+  // lines above them, which are more than one line each.
+  let last = () => Array.make(~length=places.entries->Array.length, 0)
+  let (lines, files, heads, messages, notes, others) = (
+    last(),
+    last(),
+    last(),
+    last(),
+    last(),
+    last(),
+  )
+  // The pieces of a line that has not ended yet, and how long they are together.
   let pending = ref([])
-  let lines = bytes => {
+  let kept = ref(0)
+  let readAll = bytes => {
     let matches = bytes->matchesIn(places.needles)
     // The values that start in a line, the first of them at this number among those of
     // the bytes; the number of the first one after the line.
     let rec take = (next, ~spot, ~end_) =>
       switch matches->Array.get(next) {
       | Some((at, group)) if at <= end_ =>
-        let path = switch spot {
-        | Line(_) | Kept(_) | Removed(_) | Above(_) => state.path
-        | Name | Message | Head | Other => None
+        let (taken, number) = switch spot {
+        | Line(_) | Kept(_) | Removed(_) | Above(_) => (lines, state.line)
+        | Name => (files, state.file)
+        | Head => (heads, state.commits)
+        | Message => (messages, state.commits)
+        | Notes => (notes, state.commits)
+        // What is no line of a file: once for a file, or for a commit.
+        | Other => (others, state.file + state.commits + 1)
         }
-        places->add(
-          group,
-          {
-            from: log ? Commit(state.commit->Option.getOr("")) : Staged,
-            path,
-            added: path != None && state.added,
-            spot,
-          },
-        )
+        if taken->Array.get(group) != Some(number) {
+          taken->Array.set(group, number)
+          places->add(
+            group,
+            {
+              from: log ? Commit(state.commit->Option.getOr("")) : Staged,
+              path: switch spot {
+              | Line(_) | Kept(_) | Removed(_) | Above(_) => state.path
+              | Name | Message | Notes | Head | Other => None
+              },
+              spot,
+            },
+            ~again=state.again,
+          )
+        }
         take(next + 1, ~spot, ~end_)
       | _ => next
       }
@@ -452,35 +480,56 @@ let reader = (places, ~log): CheckSecrets_Searcher.t => {
         | -1 => bytes->NodeJs.Buffer.length
         | at => at
         }
+        state.line = state.line + 1
         let spot = state->read(bytes, ~start, ~end_, ~log)
         line(end_ + 1, take(next, ~spot, ~end_))
       }
     line(0, 0)
   }
+  // Whatever is thrown while a piece is read ends the reading.
+  let safely = reading =>
+    if !places.broken {
+      try reading() catch {
+      | _ =>
+        places.broken = true
+        pending := []
+      }
+    }
   {
     feed: piece =>
-      switch piece->NodeJs.Buffer.lastIndexOfInt(lineEnd) {
-      | -1 => pending.contents->Array.push(piece)
-      | at =>
-        lines(
-          NodeJs.Buffer.concat(
+      safely(() =>
+        switch piece->NodeJs.Buffer.lastIndexOfInt(lineEnd) {
+        | -1 =>
+          kept := kept.contents + piece->NodeJs.Buffer.length
+          if kept.contents > longest {
+            JsError.throwWithMessage("a line is too long to keep")
+          }
+          pending.contents->Array.push(piece)
+        | at =>
+          let whole = NodeJs.Buffer.concat(
             pending.contents->Array.concat([piece->NodeJs.Buffer.subarray(~start=0, ~end_=at + 1)]),
-          ),
-        )
-        pending := [piece->NodeJs.Buffer.subarrayToEnd(~start=at + 1)]
-      },
-    cut: () => {
-      lines(NodeJs.Buffer.concat(pending.contents))
-      pending := []
-    },
+          )
+          pending := [piece->NodeJs.Buffer.subarrayToEnd(~start=at + 1)]
+          kept := piece->NodeJs.Buffer.length - at - 1
+          readAll(whole)
+        }
+      ),
+    cut: () =>
+      safely(() => {
+        let whole = NodeJs.Buffer.concat(pending.contents)
+        pending := []
+        kept := 0
+        readAll(whole)
+      }),
     hit: () => false,
+    found: () => [],
   }
 }
 
 // Looks once more at what the mode names, and takes down the places of the values. An
 // Error when it could not look at all of it: the places taken down are then not all.
-let look = async (places, mode: CheckSecrets_Arguments.t, ~root, ~environment) =>
-  switch mode {
+let look = async (places, mode: CheckSecrets_Arguments.t, ~root, ~environment) => {
+  let looked = switch mode {
   | Staged =>
     await CheckSecrets_Modes.stagedOnceMore(root, places->reader(~log=false), ~environment)
   | Tree =>
@@ -492,3 +541,5 @@ let look = async (places, mode: CheckSecrets_Arguments.t, ~root, ~environment) =
   | Commits(range) =>
     await CheckSecrets_Modes.commitsOnceMore(root, range, places->reader(~log=true), ~environment)
   }
+  places.broken ? Error("the reading stopped before its end") : looked
+}

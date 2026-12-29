@@ -59,3 +59,60 @@ afterAll(cleanUp)
     folder()->blobs(["HEAD:README.md"])->Result.isError->expect->toBe(true)
   })
 })
+
+// Whether git has a file at a name: what a "yes" asks before it shows the name of a file
+// that has something in common with a value.
+"check-secrets, whether git has a file at a name"->describe(() => {
+  let repository = () => {
+    let repository = repositoryOf(None)
+    repository->commit("folder/letters.txt", "héllo=wörld\n")
+    repository->commit("a blob 12", "made-up\n")
+    repository
+  }
+  let files = (repository, names) =>
+    CheckSecrets_Git.files(repository, names, ~environment=Some(environment(repository)))
+  "is said of each name, in their order: of a file, and not of a folder or of nothing"->test(() => {
+    repository()
+    ->files(["HEAD:README.md", "HEAD:folder", "HEAD:nothing here", "HEAD:folder/letters.txt"])
+    ->expect
+    ->toEqual(Ok([true, false, false, true]))
+  })
+  "is said of the commit that is asked, not of a later one"->test(() => {
+    repository()
+    ->files(["HEAD~2:folder/letters.txt", "HEAD~1:folder/letters.txt"])
+    ->expect
+    ->toEqual(Ok([false, true]))
+  })
+  // git answers for a name it does not have with the name itself: no name that is asked
+  // can make that answer look like the one for a file.
+  "is not said of a name that git does not have and that reads like git's answer for a file"->test(
+    () => {
+      repository()
+      ->files([
+        "HEAD~1:a blob 12",
+        "HEAD~1:0123456789012345678901234567890123456789 blob 12",
+        "HEAD:x missing",
+      ])
+      ->expect
+      ->toEqual(Ok([false, false, false]))
+    },
+  )
+  "is said of a file whose name reads like a part of git's answer"->test(() => {
+    repository()->files(["HEAD:a blob 12"])->expect->toEqual(Ok([true]))
+  })
+  "is not said where there is no commit yet"->test(() => {
+    let repository = folder()
+    repository->git(["init", "-q", "-b", "main"])
+    repository->files(["HEAD:README.md"])->expect->toEqual(Ok([false]))
+  })
+  // git reads a name to the end of its line.
+  "is an Error for a name with a line end in it, and git is not asked"->test(() => {
+    repository()->files(["HEAD:README.md", "HEAD:two\nlines"])->Result.isError->expect->toBe(true)
+  })
+  "is an Error outside a repository"->test(() => {
+    folder()->files(["HEAD:README.md"])->Result.isError->expect->toBe(true)
+  })
+  "is nothing, and no git is run, for no name"->test(() => {
+    folder()->files([])->expect->toEqual(Ok([]))
+  })
+})

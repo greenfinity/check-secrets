@@ -74,6 +74,36 @@ let feed = (text, search: CheckSecrets_Searcher.t) => search.feed(text->NodeJs.B
   })
 })
 
+// Which values the search found: a "yes" has to tell each of them.
+"check-secrets, the values the search found"->describe(() => {
+  let foundAfter = steps => {
+    let search = CheckSecrets_Searcher.make([
+      "other-made-up-value",
+      secret,
+      "a-third-made-up-value",
+    ])
+    steps->Array.forEach(step => step(search))
+    search.found()
+  }
+  "are none where no value is"->test(() => {
+    foundAfter([feed("nothing of a value", ...)])->expect->toEqual([])
+  })
+  "are each value that was in a piece, once, in the order they were found"->test(() => {
+    foundAfter([
+      feed(`+${secret} and ${secret}`, ...),
+      feed("nothing", ...),
+      feed(`+other-made-up-value, ${secret}`, ...),
+    ])
+    ->expect
+    ->toEqual([secret, "other-made-up-value"])
+  })
+  "have a value that was cut in two by the end of a piece"->test(() => {
+    foundAfter([feed("+a-third-made", ...), feed("-up-value;", ...)])
+    ->expect
+    ->toEqual(["a-third-made-up-value"])
+  })
+})
+
 "check-secrets, the staged changes"->describe(() => {
   "says yes to a staged file that holds a value"->test(() => {
     let repository = repository()

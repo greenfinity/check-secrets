@@ -125,6 +125,28 @@ let answer = (repository, args) => {
 // The top of a worktree as git names it: the temporary folder is behind a link on macOS.
 let top = repository => repository->gitOutput(["rev-parse", "--show-toplevel"])
 
+// A git command that makes a commit, with this date as the commit's own: the order git
+// lists commits in goes by their dates.
+let gitAt = (repository, date, args) => {
+  let result = NodeJs.ChildProcess.spawnSync(
+    "git",
+    ["-c", "user.name=Test", "-c", "user.email=test@example.invalid"]->Array.concat(args),
+    {
+      cwd: repository,
+      env: Dict.fromArray(
+        environment(repository)
+        ->Dict.toArray
+        ->Array.concat([("GIT_AUTHOR_DATE", date), ("GIT_COMMITTER_DATE", date)]),
+      ),
+    },
+  )
+  if result.status->Nullable.make->Nullable.toOption != Some(0) {
+    JsError.throwWithMessage(
+      `git ${args->Array.join(" ")}: ${result.stderr->NodeJs.Buffer.toString}`,
+    )
+  }
+}
+
 // The short name git gives a commit, as the lines below a "yes" have it.
 let short = (repository, commit) => repository->gitOutput(["rev-parse", "--short", commit])
 

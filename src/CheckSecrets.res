@@ -133,12 +133,14 @@ let line = answer =>
     }
 
   // The env files that were read as the lines below a "yes" name them, each with its
-  // values to look for and what tells them.
+  // values to look for and what tells them: those of the file on disk, and those of its
+  // staged version.
   let namedOf = read =>
     read->Array.flatMap(((_, ofMain, read)) =>
-      read->Array.map(({name, named}: CheckSecrets_Listing.read) => (
+      read->Array.map(({name, named, staged}: CheckSecrets_Listing.read) => (
         ofMain ? `${name} of the main worktree` : name,
         named,
+        staged,
       ))
     )
 
@@ -191,7 +193,14 @@ let line = answer =>
         | Ok(what) if search.hit() => (
             Yes({files, what}),
             () =>
-              read->namedOf->CheckSecrets_Report.told(~mode, ~root=worktrees.root, ~environment),
+              read
+              ->namedOf
+              ->CheckSecrets_Report.told(
+                ~mode,
+                ~root=worktrees.root,
+                ~environment,
+                ~first=search.found(),
+              ),
           )
         | Ok(what) => (No({files, what}), nothingToTell)
         }
@@ -220,15 +229,44 @@ let answer = async (~cwd, ~arguments, ~environment) => {
   answer
 }
 
+%%private(
+  let process = NodeJsGaps.Process.process
+
+  // What is written is written when it can be: an output that was closed (a reader that
+  // took the first line, or none) ends nothing and changes no status.
+  let writeWhateverBecomesOfIt = () => {
+    process->NodeJs.Process.stdout->NodeJs.Stream.onError(_ => ())->ignore
+    process->NodeJs.Process.stderr->NodeJs.Stream.onError(_ => ())->ignore
+  }
+
+  // From here on the process ends with the status of the answer, whatever is thrown and
+  // wherever: nothing of what tells a "yes" changes it.
+  let endAs = status => {
+    process->NodeJsGaps.Process.setExitCode(status)
+    process
+    ->NodeJs.Process.onUncaughtException((_, _) => process->NodeJs.Process.exitWithCode(status))
+    ->ignore
+  }
+)
+
 // Prints the answer, then the lines that tell a "yes", and gives the status the process
 // ends with: that of the answer, whatever became of those lines. git runs with the
 // environment of the process.
 let main = async (~cwd, ~arguments) => {
+  writeWhateverBecomesOfIt()
   let (answer, tell) = await answered(~cwd, ~arguments, ~environment=None)
+  switch answer {
+  | Yes(_) => endAs(answer->status)
+  | No(_) | NothingLookedFor(_) | CouldNotLook(_) | Usage => ()
+  }
   answer->print
-  switch await tell() {
-  | [] => ()
-  | told => Console.log(told->Array.join("\n"))
+  try {
+    switch await tell() {
+    | [] => ()
+    | told => Console.log(told->Array.join("\n"))
+    }
+  } catch {
+  | _ => ()
   }
   answer->status
 }
