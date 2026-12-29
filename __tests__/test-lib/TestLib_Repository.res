@@ -125,6 +125,9 @@ let answer = (repository, args) => {
 // The top of a worktree as git names it: the temporary folder is behind a link on macOS.
 let top = repository => repository->gitOutput(["rev-parse", "--show-toplevel"])
 
+// The short name git gives a commit, as the lines below a "yes" have it.
+let short = (repository, commit) => repository->gitOutput(["rev-parse", "--short", commit])
+
 // A linked worktree of the repository, on a branch of its own, in a folder of its own.
 let linked = repository => {
   let worktree = folder()

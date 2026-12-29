@@ -2,7 +2,7 @@
 
 A command that answers one question about a git repository: **is a value of its git-ignored env files in what is about to be committed or pushed?**
 
-It reads what is not committed of the env files of the repository (`.env`, `.env.local`, …, at its root and in every folder below it; in a linked worktree those of the main worktree as well), and looks for each of their values, as it stands, in the staged changes, in the tracked files, or in the changes and messages of a range of commits. It answers "yes" or "no" in one line, and never prints a value or the line that holds one. When it could not look, it says so and never answers "no". Where it looks and can still miss a value is said below, under "What it does not find" and "Limits of this version": read them before a "no" is relied on.
+It reads what is not committed of the env files of the repository (`.env`, `.env.local`, …, at its root and in every folder below it; in a linked worktree those of the main worktree as well), and looks for each of their values, as it stands, in the staged changes, in the tracked files, or in the changes and messages of a range of commits. It answers "yes" or "no" in its first line. Below a "yes" it says which value is meant, by the env file and the variable that has it, and where the value is: the file and the line, or the commit. It never prints a value or the line that holds one. When it could not look, it says so and never answers "no". Where it looks and can still miss a value is said below, under "What it does not find" and "Limits of this version": read them before a "no" is relied on.
 
 It needs no list of patterns and knows no provider's key format: what it looks for is what the repository itself keeps secret.
 
@@ -51,6 +51,7 @@ Cases in which the check looks, answers "no" or "nothing was looked for", and a 
 - **A linked worktree whose main worktree cannot be read.** Of a bare repository, which has no main worktree, only the linked worktree's own env files are read: where the secrets of such a repository are, the check cannot know. Where git cannot say which folder the main worktree is (a repository made with `git init --separate-git-dir`), the check says "could not look" in every linked worktree, and ends with 2.
 - **As a git hook in a linked worktree, when the hook changes into a submodule** before it runs the check: the hook's `GIT_DIR` names the linked worktree, the folder is in another repository, and the check takes that folder for the top of the worktree. `--tree` then looks for the tracked files where they are not, reads none, and can answer "no".
 - **The commit that brings an env file in, or a new value into a committed one, is answered "yes".** An env file that is staged for its first commit is not committed yet, and is read, in the version that is staged and in the one on disk. That stops the commit of a `.env.local` that was added by mistake; it also stops the one commit that adds a `.env.production` on purpose. In the same way the commit that changes a value of a committed env file on purpose is stopped (`.env.production (its changes)`): the new value is not committed yet. And so is the commit that ends a merge by hand (`git commit`, `git merge --continue`) when the other branch brought an env file in or changed a value of one, a `git cherry-pick --continue` of such a commit, and a `git commit` made while a rebase is stopped (`git rebase --continue` runs no pre-commit hook). Each needs `git commit --no-verify`. From the next commit on the values are committed, and are not read. A committed env file that is renamed and nothing else (`git mv`, the staged file byte for byte the committed one) is no new file.
+- **The places of a "yes" are read out of git's own form of a diff and of a commit.** The second look asks git for that form (the marks before the name of a file, the form of a commit), whatever the configuration says of them. What it does not ask for is told less exactly: with `log.diffMerges` set to `combined` or `dense-combined`, a place in a merge commit is told as `outside the lines of a file, in what git writes of the changes`, with the commit and without the file and the line. So is a value in anything else git writes that is no line of a file.
 - **With `GIT_TRACE=1`**, or another setting that makes git write to its standard error, every run says "could not look": a word of git there is taken for a list that is not whole.
 - **A tracked env file that git or the check cannot read as a file** makes every run say "could not look", until what is in its place is staged: one whose name has a line end in it, a submodule whose folder has the name of an env file, a tracked `p/.env` whose folder `p` was replaced on disk by a file or a link.
 - **The commit that takes a value out is answered "yes" too.** The staged changes and `--commits` are searched as whole diffs: the added lines, the removed lines, and the unchanged lines around a change. With the check in a pre-commit hook, the commit that removes a value from a tracked file is stopped, and needs `git commit --no-verify`. The value stays in the history all the same: it has to be considered leaked, and replaced where it came from.
@@ -67,7 +68,7 @@ check-secrets --commits A..B     # the changes and the messages of these commits
 
 ## The three answers
 
-| Exit | Answer | The line it prints |
+| Exit | Answer | The line it prints (of a "yes": the first) |
 | --- | --- | --- |
 | 0 | **no**: the values were looked for and none is there | `no: no value of .env.local is in the staged changes` |
 | 0 | **nothing was looked for**: there is no such env file, or no value of 8 characters in any, or none that is not committed in an env file | `nothing was looked for: there is no .env or .env.* to read in <root> (.env.example is not read, nor what is committed of an env file that no rule ignores)` |
@@ -92,6 +93,52 @@ In a linked worktree it says whose they are, and where the main worktree is:
 no: no value of .env.local, web/packages/site/.env.local of the main worktree (/home/me/project) is in the staged changes
 no: no value of .env.test.local of this worktree and .env.local of the main worktree (/home/me/project) is in the staged changes
 ```
+
+## What a "yes" tells
+
+The first line of a "yes" and its exit are the answer, and are what they were in 0.1.0: whatever reads them can leave the rest unread. Below the first line, on the standard output, a "yes" says which value is meant and where it is, so that it can be taken out. A "no", "nothing was looked for" and "could not look" are one line, as before.
+
+The staged changes:
+
+```text
+yes: a value of .env.local, service/.env is in the staged changes. Do not commit or push it; take it out first.
+  the value of API_KEY, OLD_API_KEY in .env.local, of SERVICE_KEY in service/.env:
+    staged: config/settings.js, lines 12, 40
+    staged: docs/setup.md, line 7, not changed: git shows it beside a change
+  the value of DATABASE_URL in service/.env:
+    staged: docker-compose.yml, line 9 of the version before: the change takes it out
+```
+
+The tracked files, with `--tree`:
+
+```text
+yes: a value of .env.local is in the tracked files and the staged changes. Do not commit or push it; take it out first.
+  the value of API_KEY in .env.local:
+    config/settings.js, lines 12, 40
+    docs/a folder/setup notes [draft].md, line 7
+    test/fixtures/responses.json, lines 3, 18, 33, 48, 63, 78, 93
+    and 31 more
+```
+
+A range of commits, with `--commits origin/main..HEAD`:
+
+```text
+yes: a value of .env.local is in the 14 commits of origin/main..HEAD. Do not commit or push it; take it out first.
+  the value of API_KEY in .env.local:
+    commit 1a2b3c4: its message
+    commit 1a2b3c4: config/settings.js, line 12
+    and 3 other commits of the range
+```
+
+- **Which value:** one line for each value that was found, `the value of <variable> in <env file>`. The env file is named as on the first line: by its path from the root, `.env (its changes)` for a committed one of which the changes were read, and `.env.local of the main worktree` in a linked worktree (where the main worktree is, the first line says). A value that several variables or several env files have is named once, with all of them, and its places are listed once. The values come in the order of the env files on the first line, those of one file by the names of their variables.
+- **What a name is:** what stands before the `=` of the line that sets the value, without `export` and the spaces around it, when that is a plain name: letters, digits, `_`, `.` and `-`. Node's parser takes any text before a `=` for a name (`some words: here=…`); such a text is not shown, and the value is told by the number of its line in the env file: `the value of line 7 in .env.local`. So is a line inside a value of several lines that looks like one that sets a variable, which is looked for as the shell would cut it ("How a file is read"): what stands before its `=` is a piece of that value. The text of a line of an env file is never shown.
+- **Where, in the tracked files:** the path of the file from the root, and the numbers of its lines, counted from 1. A value of several lines is told by the line it starts in.
+- **Where, in the staged changes:** `staged:`, the path, and the number of the line in the staged version of the file. The staged changes are looked at as git shows them, a diff, and all of it counts ("Limits of this version"), so a place can also be a line that the change leaves as it is and git shows beside it (`not changed: git shows it beside a change`, or `a line above line 7, not changed: git shows it as the heading of a change`), or a line that the change takes out, numbered in the committed version (`line 9 of the version before: the change takes it out`). With `--tree` the places in the tracked files come first, then those in the staged changes.
+- **Where, in a range of commits:** the first commit of the range that has the value, by its short name, with the places in it; and how many other commits of the range have it, counted and not listed. *A commit has a value* when the value is in what `git log` shows of that commit, which is what the mode looks at: its message (`its message`) and the lines above it (`the lines above its message (the author, the date)`), the lines it adds, the lines it takes out, and the unchanged lines git shows beside a change. It is not asked whether the files of the commit, its tree, hold the value. *The first* is the first in the order `git log --reverse` gives the commits of the range, the oldest first: when a commit of the range brought the value in, it is that one, and the history is to be rewritten from there. A merge is one commit, though git shows it once for each of its parents.
+- **How many places:** of each value the first 10, a place being one line of one file, or the message of a commit; then one line that counts the others (`and 31 more`; of a range of commits `and 31 more in commit 1a2b3c4`, the places being those of the first commit). The lines of one file that are of one kind are written in one line of the output. The order is that of the reading: the tracked files in the order of their paths, as git lists them, then the staged changes; a diff from its top. Every place is counted for the answer as before: the bound is on what is listed.
+- **What is never shown:** a value, whole or in part, its length, or anything made of it; the text of a line of an env file; the line of a tracked file, of a diff or of a message that holds a value. What the lines show beside their own words are names: of env files, of variables, of tracked files, of commits. And a name that has a value in it which is looked for, whichever value, is not shown either: a staged file named after a key is `the name of a file, which is not shown`; a file in a folder whose path an env file has (`UPLOADS=public/uploads`) is `a file whose name is not shown: the value of UPLOADS in .env.local is in it`; a variable whose name another variable has as its value is `a variable whose name is not shown`. A character in a name that would end the line (a line end, a tab) is shown as `?`.
+- **The answer does not wait for these lines, and is not changed by them.** The first line is printed when the search has ended, as before. Only after a "yes" the same files, changes or commits are read a second time to take down the places. When that second look fails or finds nothing (a file changed in between, a git that cannot be run again), one line says so (`which value, and where, could not be told: …`, or after the places it has `not every place may be named: …`), and the exit is that of the "yes", 1. A "no" costs nothing of this; a "yes" reads twice.
+- **Where this output belongs:** in a terminal. The lines of a "yes" hold no value, but they name the env files of a repository, the variables in them and the place where one got out: that is nothing for a public log. A CI job that runs the check on a public repository should keep these lines out of its log, and show the first line only (`check-secrets --commits "$BASE..$HEAD" | head -n 1`, with the exit of the check kept: `set -o pipefail`).
 
 A check that did not run must not reassure. So the command starts the check in a process of its own and takes only a status the check itself gives for an answer: when node could not load the check, when something was thrown, when the process ended without an answer or was ended by a signal, the command says "could not look" and exits with 2. Exit 0 always means that the check ran to its end.
 

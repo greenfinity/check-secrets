@@ -15,7 +15,11 @@
 //
 // A key that is only exported in the shell is in no file, and is not looked for.
 //
-// It prints "yes" or "no", never a value or the line that holds one.
+// It prints "yes" or "no", never a value or the line that holds one. Below a "yes" it
+// says which value is meant, by the env file and the variable that has it, and where it
+// is: the tracked file and the line, or the commit (CheckSecrets_Report). The first line
+// and the status are the answer; those lines are made after the first line is printed,
+// of a second look, and change nothing of it.
 //
 // What it cannot find: a value that is not there as it stands in the file, byte for byte:
 // one split across lines, or encoded (base64, URL-encoded, escaped, compressed). A "no" is
@@ -36,7 +40,8 @@
 // (CheckSecrets_Arguments), where it looks (CheckSecrets_Worktrees), which files
 // (CheckSecrets_Files, CheckSecrets_Listing), their values (CheckSecrets_Values), the search
 // (CheckSecrets_Searcher), git (CheckSecrets_Git), the three things looked at
-// (CheckSecrets_Modes), and the entry point (CheckSecrets_Main), which only calls `main`
+// (CheckSecrets_Modes), where a value is and how a "yes" tells it (CheckSecrets_Places,
+// CheckSecrets_Report), and the entry point (CheckSecrets_Main), which only calls `main`
 // here.
 
 // What the check answers. Each carries what its line says after the first words.
@@ -69,7 +74,8 @@ let status = answer =>
   | CouldNotLook(_) | Usage => 2
   }
 
-// The one line the check prints. It holds no value of an env file.
+// The first line the check prints, the only one of every answer but "yes". It holds no
+// value of an env file.
 let line = answer =>
   switch answer {
   | No({files, what}) => `no: no value of ${files} is in ${what}`
@@ -87,6 +93,9 @@ let line = answer =>
     | No(_) | Yes(_) | NothingLookedFor(_) => Console.log(answer->line)
     | CouldNotLook(_) | Usage => Console.error(answer->line)
     }
+
+  // No line below the first: of every answer but "yes".
+  let nothingToTell = async () => []
 
   // The env files that are read, with their values: of the worktree the check runs in,
   // and of the main worktree when that is another. Both are read before anything is
@@ -123,16 +132,29 @@ let line = answer =>
       )
     }
 
-  // The answer for a worktree, once its top and its main worktree are known.
+  // The env files that were read as the lines below a "yes" name them, each with its
+  // values to look for and what tells them.
+  let namedOf = read =>
+    read->Array.flatMap(((_, ofMain, read)) =>
+      read->Array.map(({name, named}: CheckSecrets_Listing.read) => (
+        ofMain ? `${name} of the main worktree` : name,
+        named,
+      ))
+    )
+
+  // The answer for a worktree, once its top and its main worktree are known; and what
+  // makes the lines that tell a "yes", when it is called.
   let answerIn = async (worktrees: CheckSecrets_Worktrees.t, ~mode, ~environment) =>
     switch worktrees->readOf(~environment) {
-    | Error(reason) => CouldNotLook(reason)
-    | Ok(read) if read->Array.every(((_, _, read)) => read == []) =>
-      NothingLookedFor(
-        CheckSecrets_Files.noneIn(
-          worktrees.root,
-          ~main=?worktrees.main->Option.map(({root}) => root),
+    | Error(reason) => (CouldNotLook(reason), nothingToTell)
+    | Ok(read) if read->Array.every(((_, _, read)) => read == []) => (
+        NothingLookedFor(
+          CheckSecrets_Files.noneIn(
+            worktrees.root,
+            ~main=?worktrees.main->Option.map(({root}) => root),
+          ),
         ),
+        nothingToTell,
       )
     | Ok(read) =>
       let files =
@@ -153,37 +175,60 @@ let line = answer =>
           read
           ->Array.flatMap(((_, _, read)) => read->Array.flatMap(({published}) => published))
           ->CheckSecrets_Values.lookedFor
-        NothingLookedFor(
-          `there is no value of ${CheckSecrets_Values.shortest->Int.toString} characters or more in ${files}${published == []
-              ? ""
-              : " that is not committed in an env file"}`,
+        (
+          NothingLookedFor(
+            `there is no value of ${CheckSecrets_Values.shortest->Int.toString} characters or more in ${files}${published == []
+                ? ""
+                : " that is not committed in an env file"}`,
+          ),
+          nothingToTell,
         )
       | values =>
         let search = CheckSecrets_Searcher.make(values)
         switch await mode->look(~root=worktrees.root, ~search, ~environment) {
-        | Error(reason) => CouldNotLook(reason)
-        | Ok(what) => search.hit() ? Yes({files, what}) : No({files, what})
+        | Error(reason) => (CouldNotLook(reason), nothingToTell)
+        // The answer is given here. What tells it is made after it, of a second look.
+        | Ok(what) if search.hit() => (
+            Yes({files, what}),
+            () =>
+              read->namedOf->CheckSecrets_Report.told(~mode, ~root=worktrees.root, ~environment),
+          )
+        | Ok(what) => (No({files, what}), nothingToTell)
         }
       }
     }
 )
 
 // The answer to these arguments, in the repository of this working directory, with git
-// run in this environment (CheckSecrets_Git: None is that of the check's own process).
-let answer = async (~cwd, ~arguments, ~environment) =>
+// run in this environment (CheckSecrets_Git: None is that of the check's own process);
+// and what makes the lines that tell a "yes" below its first line, when it is called:
+// none for any other answer. The answer does not wait for those lines, and is not
+// changed by them.
+let answered = async (~cwd, ~arguments, ~environment) =>
   switch arguments->CheckSecrets_Arguments.parse {
-  | None => Usage
+  | None => (Usage, nothingToTell)
   | Some(mode) =>
     switch cwd->CheckSecrets_Worktrees.find(~environment) {
-    | Error(reason) => CouldNotLook(reason)
+    | Error(reason) => (CouldNotLook(reason), nothingToTell)
     | Ok(worktrees) => await worktrees->answerIn(~mode, ~environment)
     }
   }
 
-// Prints the answer, and gives the status the process ends with. git runs with the
+// The answer alone.
+let answer = async (~cwd, ~arguments, ~environment) => {
+  let (answer, _) = await answered(~cwd, ~arguments, ~environment)
+  answer
+}
+
+// Prints the answer, then the lines that tell a "yes", and gives the status the process
+// ends with: that of the answer, whatever became of those lines. git runs with the
 // environment of the process.
 let main = async (~cwd, ~arguments) => {
-  let answer = await answer(~cwd, ~arguments, ~environment=None)
+  let (answer, tell) = await answered(~cwd, ~arguments, ~environment=None)
   answer->print
+  switch await tell() {
+  | [] => ()
+  | told => Console.log(told->Array.join("\n"))
+  }
   answer->status
 }

@@ -31,8 +31,14 @@
 
 // An env file that was read: as an answer names it, the values to look for of it, and
 // those of its values that are not looked for because they are published: an env file
-// that is committed on purpose has them.
-type read = {name: string, values: array<string>, published: array<string>}
+// that is committed on purpose has them. `named` are the values to look for once more,
+// each with what tells it (CheckSecrets_Values): what a "yes" names a value by.
+type read = {
+  name: string,
+  values: array<string>,
+  published: array<string>,
+  named: array<CheckSecrets_Values.named>,
+}
 
 %%private(
   // The paths of a list of git's, each ended by a NUL.
@@ -168,9 +174,9 @@ type read = {name: string, values: array<string>, published: array<string>}
     )
   }
 
-  // The values of a text of an env file.
+  // The values of a text of an env file, each with what tells it.
   let valuesOf = (path, text) =>
-    switch text->CheckSecrets_Values.valuesOf {
+    switch text->CheckSecrets_Values.namedOf {
     | values => Ok(values)
     | exception JsExn(error) => path->unread(error->codeOf)
     }
@@ -192,8 +198,16 @@ type read = {name: string, values: array<string>, published: array<string>}
 
   // These values apart: those to look for, and those that are published, which an env
   // file has that is committed on purpose.
-  let apart = (values, ~published) =>
-    values->Array.partition(value => !(published->Set.has(value->plain)))
+  let apart = (values: array<CheckSecrets_Values.named>, ~published) =>
+    values->Array.partition(({value}) => !(published->Set.has(value->plain)))
+
+  // An env file that is read, of its values to look for and of its published ones.
+  let readAs = (name, values: array<CheckSecrets_Values.named>, ~published) => {
+    name,
+    values: values->Array.map(({value}) => value),
+    published: published->Array.map(({value}: CheckSecrets_Values.named) => value),
+    named: values,
+  }
 
   // The names git is asked the versions of a tracked env file by: the staged one, and
   // the committed one of a file that is committed on purpose.
@@ -229,7 +243,7 @@ type read = {name: string, values: array<string>, published: array<string>}
         | Some(text) =>
           file.path
           ->valuesOf(text)
-          ->Result.map(values => all->Array.concat(values->Array.map(plain)))
+          ->Result.map(values => all->Array.concat(values->Array.map(({value}) => value->plain)))
         }
       )
     )
@@ -255,9 +269,9 @@ type read = {name: string, values: array<string>, published: array<string>}
       let (values, published) = values->apart(~published)
       switch (file->committed(~version), values) {
       | (Some(_), []) => None
-      | (Some(_), values) => Some({name: path->CheckSecrets_Files.changesOf, values, published})
+      | (Some(_), values) => Some(path->CheckSecrets_Files.changesOf->readAs(values, ~published))
       // No such file in the last commit, or one that is there by mistake: read whole.
-      | (None, values) => Some({name: path, values, published})
+      | (None, values) => Some(path->readAs(values, ~published))
       }
     })
   }
@@ -274,7 +288,7 @@ type read = {name: string, values: array<string>, published: array<string>}
         let (values, published) = values->apart(~published)
         switch (read, values) {
         | (NotPublished, []) => None
-        | _ => Some({name: path, values, published})
+        | _ => Some(path->readAs(values, ~published))
         }
       })
     )

@@ -23,6 +23,14 @@ let said = (repository, args) => {
   (status, output->String.trim)
 }
 
+// The same of a "yes": its first line, and below it the lines that say which value is
+// meant and where it is (CheckSecrets_Report), as these cases expect them.
+let yes = (line, told) => (Some(1), [line]->Array.concat(told)->Array.join("\n"))
+
+// The value of the KEY of this env file, in the first line of a staged config.js: what
+// most of the cases here stage.
+let keyStaged = file => [`  the value of KEY in ${file}:`, "    staged: config.js, line 1"]
+
 // A repository with one commit: these files, and a .gitignore of this text. Then the env
 // files of these names and texts are written, and left as they are.
 let repositoryFrom = (~ignore, ~committed, ~written) => {
@@ -108,10 +116,12 @@ let repositoryFrom = (~ignore, ~committed, ~written) => {
     repository
     ->said([])
     ->expect
-    ->toEqual((
-      Some(1),
-      "yes: a value of .a-tool/.env.production.local is in the staged changes. Do not commit or push it; take it out first.",
-    ))
+    ->toEqual(
+      yes(
+        "yes: a value of .a-tool/.env.production.local is in the staged changes. Do not commit or push it; take it out first.",
+        ".a-tool/.env.production.local"->keyStaged,
+      ),
+    )
   })
   "does not look deeper into such a folder, node_modules for one"->test(() => {
     let repository = repositoryFrom(
@@ -204,10 +214,12 @@ let repositoryFrom = (~ignore, ~committed, ~written) => {
     repository
     ->checkPiped(~pipe=`${repository}/.env`, ~text=`KEY=${secret}\n`, [])
     ->expect
-    ->toEqual((
-      Some(1),
-      "yes: a value of .env is in the staged changes. Do not commit or push it; take it out first.",
-    ))
+    ->toEqual(
+      yes(
+        "yes: a value of .env is in the staged changes. Do not commit or push it; take it out first.",
+        ".env"->keyStaged,
+      ),
+    )
   })
   "is read at the root of the main worktree from a linked one"->test(() => {
     let main = repositoryOf(None)
@@ -216,10 +228,12 @@ let repositoryFrom = (~ignore, ~committed, ~written) => {
     worktree
     ->checkPiped(~pipe=`${main}/.env`, ~text=`KEY=${secret}\n`, [])
     ->expect
-    ->toEqual((
-      Some(1),
-      `yes: a value of .env of the main worktree (${main->top}) is in the staged changes. Do not commit or push it; take it out first.`,
-    ))
+    ->toEqual(
+      yes(
+        `yes: a value of .env of the main worktree (${main->top}) is in the staged changes. Do not commit or push it; take it out first.`,
+        ".env of the main worktree"->keyStaged,
+      ),
+    )
   })
 })
 
@@ -286,10 +300,18 @@ let repositoryFrom = (~ignore, ~committed, ~written) => {
     repository
     ->said([])
     ->expect
-    ->toEqual((
-      Some(1),
-      "yes: a value of packages/site/.env.production is in the staged changes. Do not commit or push it; take it out first.",
-    ))
+    ->toEqual(
+      yes(
+        "yes: a value of packages/site/.env.production is in the staged changes. Do not commit or push it; take it out first.",
+        [
+          "  the value of OTHER in packages/site/.env.production:",
+          "    staged: packages/site/.env.production, line 2",
+          "  the value of SETTING in packages/site/.env.production:",
+          "    staged: packages/site/.env.production, line 1",
+          "    staged: packages/web/.env.production, line 1 of the version before: the change takes it out",
+        ],
+      ),
+    )
   })
   "says in its reason that a committed env file is not read"->test(() => {
     let repository = committing(~written=[])
@@ -372,13 +394,19 @@ let repositoryFrom = (~ignore, ~committed, ~written) => {
     repository
   }
   "is a yes for the commits that brought it in, before a push"->test(() => {
-    mistaken()
+    let repository = mistaken()
+    repository
     ->said(["--commits", "HEAD~1..HEAD"])
     ->expect
-    ->toEqual((
-      Some(1),
-      "yes: a value of .env.local is in the 1 commit of HEAD~1..HEAD. Do not commit or push it; take it out first.",
-    ))
+    ->toEqual(
+      yes(
+        "yes: a value of .env.local is in the 1 commit of HEAD~1..HEAD. Do not commit or push it; take it out first.",
+        [
+          "  the value of KEY in .env.local:",
+          `    commit ${repository->short("HEAD")}: .env.local, line 1`,
+        ],
+      ),
+    )
   })
   "is a yes for the tracked files"->test(() => {
     mistaken()->answer(["--tree"])->expect->toEqual((Some(1), "yes"))
@@ -416,7 +444,12 @@ let repositoryFrom = (~ignore, ~committed, ~written) => {
     repository
     ->said([])
     ->expect
-    ->toEqual((Some(1), `yes: a value of .env (its changes) is in the staged changes. ${advice}`))
+    ->toEqual(
+      yes(
+        `yes: a value of .env (its changes) is in the staged changes. ${advice}`,
+        ["  the value of KEY in .env (its changes):", "    staged: .env, line 2"],
+      ),
+    )
   })
   "is a yes for another staged file that holds the key"->test(() => {
     let repository = filled()
@@ -470,10 +503,12 @@ let repositoryFrom = (~ignore, ~committed, ~written) => {
     worktree
     ->said([])
     ->expect
-    ->toEqual((
-      Some(1),
-      `yes: a value of .env (its changes) of the main worktree (${main->top}) is in the staged changes. ${advice}`,
-    ))
+    ->toEqual(
+      yes(
+        `yes: a value of .env (its changes) of the main worktree (${main->top}) is in the staged changes. ${advice}`,
+        ".env (its changes) of the main worktree"->keyStaged,
+      ),
+    )
   })
 })
 
@@ -496,19 +531,19 @@ let repositoryFrom = (~ignore, ~committed, ~written) => {
     repository->stage("config.js", `export const key = "${secret}";\n`)
     repository
   }
-  let yes = (
-    Some(1),
+  let found = yes(
     "yes: a value of .env (its changes) is in the staged changes. Do not commit or push it; take it out first.",
+    ".env (its changes)"->keyStaged,
   )
   "is found in a file that is marked to be skipped"->test(() => {
     let repository = filledWith([])
     repository->git(["update-index", "--skip-worktree", ".env"])
-    repository->withKeyStaged->said([])->expect->toEqual(yes)
+    repository->withKeyStaged->said([])->expect->toEqual(found)
   })
   "is found in a file that is marked as unchanged"->test(() => {
     let repository = filledWith([])
     repository->git(["update-index", "--assume-unchanged", ".env"])
-    repository->withKeyStaged->said([])->expect->toEqual(yes)
+    repository->withKeyStaged->said([])->expect->toEqual(found)
   })
   "is found in the main worktree's skipped file from a linked worktree"->test(() => {
     let main = filledWith([])
@@ -518,10 +553,12 @@ let repositoryFrom = (~ignore, ~committed, ~written) => {
     ->withKeyStaged
     ->said([])
     ->expect
-    ->toEqual((
-      Some(1),
-      `yes: a value of .env (its changes) of the main worktree (${main->top}) is in the staged changes. Do not commit or push it; take it out first.`,
-    ))
+    ->toEqual(
+      yes(
+        `yes: a value of .env (its changes) of the main worktree (${main->top}) is in the staged changes. Do not commit or push it; take it out first.`,
+        ".env (its changes) of the main worktree"->keyStaged,
+      ),
+    )
   })
   // A filter: git stores another text than the one on disk, and takes the file for
   // unchanged. What a reader of the repository has is the stored text; the values that
@@ -534,7 +571,7 @@ let repositoryFrom = (~ignore, ~committed, ~written) => {
     repository->write(".env", `KEY=${secret}\n`)
     repository->git(["add", ".gitattributes", ".env"])
     repository->git(["commit", "-q", "-m", "an env file, stored through a filter"])
-    repository->withKeyStaged->said([])->expect->toEqual(yes)
+    repository->withKeyStaged->said([])->expect->toEqual(found)
   })
   // A committed link: what git has is where the link leads, not what is there.
   "is found in a file outside the repository that a committed link leads to"->test(() => {
@@ -544,7 +581,7 @@ let repositoryFrom = (~ignore, ~committed, ~written) => {
     TestLib_NodeJsGaps.Fs.symlinkSync(~target=outside, ~path=`${repository}/.env`)
     repository->git(["add", ".env"])
     repository->git(["commit", "-q", "-m", "a link to an env file"])
-    repository->withKeyStaged->said([])->expect->toEqual(yes)
+    repository->withKeyStaged->said([])->expect->toEqual(found)
   })
   // What cannot be compared is no "no". The folder can be listed and nothing in it can be
   // read: git says nothing of it.
@@ -594,10 +631,12 @@ let repositoryFrom = (~ignore, ~committed, ~written) => {
     repository
     ->said(["--tree"])
     ->expect
-    ->toEqual((
-      Some(1),
-      "yes: a value of dist/.env.production is in the tracked files and the staged changes. Do not commit or push it; take it out first.",
-    ))
+    ->toEqual(
+      yes(
+        "yes: a value of dist/.env.production is in the tracked files and the staged changes. Do not commit or push it; take it out first.",
+        ["  the value of KEY in dist/.env.production:", "    config.js, line 1"],
+      ),
+    )
   })
   "is not looked for with the committed values it has beside such a value"->test(() => {
     let repository = built(`SETTING=${known}-production\nKEY=${secret}\n`)
@@ -703,10 +742,15 @@ let repositoryFrom = (~ignore, ~committed, ~written) => {
     repository
     ->said([])
     ->expect
-    ->toEqual((
-      Some(1),
-      "yes: a value of .env.development (its changes), .env.local is in the staged changes. Do not commit or push it; take it out first.",
-    ))
+    ->toEqual(
+      yes(
+        "yes: a value of .env.development (its changes), .env.local is in the staged changes. Do not commit or push it; take it out first.",
+        [
+          "  the value of KEY in .env.development (its changes), of KEY in .env.local:",
+          "    staged: .env.development, line 2",
+        ],
+      ),
+    )
   })
   // An env file that was committed against the rule that ignores it publishes nothing:
   // what it had in the last commit is still a secret, here in another env file.
@@ -725,10 +769,19 @@ let repositoryFrom = (~ignore, ~committed, ~written) => {
     repository
     ->said([])
     ->expect
-    ->toEqual((
-      Some(1),
-      "yes: a value of .env.local, service/.env is in the staged changes. Do not commit or push it; take it out first.",
-    ))
+    ->toEqual(
+      yes(
+        "yes: a value of .env.local, service/.env is in the staged changes. Do not commit or push it; take it out first.",
+        [
+          // The placeholder that was staged into the mistaken file is a value of it too.
+          "  the value of KEY in .env.local:",
+          "    staged: .env.local, line 1",
+          "  the value of KEY in service/.env:",
+          "    staged: .env.local, line 1 of the version before: the change takes it out",
+          "    staged: config.js, line 1",
+        ],
+      ),
+    )
   })
 })
 
@@ -779,10 +832,12 @@ let repositoryFrom = (~ignore, ~committed, ~written) => {
     worktree
     ->said([])
     ->expect
-    ->toEqual((
-      Some(1),
-      `yes: a value of ${main->ofMain} is in the staged changes. Do not commit or push it; take it out first.`,
-    ))
+    ->toEqual(
+      yes(
+        `yes: a value of ${main->ofMain} is in the staged changes. Do not commit or push it; take it out first.`,
+        ".env.local of the main worktree"->keyStaged,
+      ),
+    )
   })
   "finds them when it is run in a folder below the top of the linked worktree"->test(() => {
     let worktree = main()->linked
@@ -881,10 +936,12 @@ let repositoryFrom = (~ignore, ~committed, ~written) => {
     worktree
     ->said([])
     ->expect
-    ->toEqual((
-      Some(1),
-      `yes: a value of .env.local of the main worktree (${main->top}) is in the staged changes. Do not commit or push it; take it out first.`,
-    ))
+    ->toEqual(
+      yes(
+        `yes: a value of .env.local of the main worktree (${main->top}) is in the staged changes. Do not commit or push it; take it out first.`,
+        ".env.local of the main worktree"->keyStaged,
+      ),
+    )
   })
   // No main worktree to read, or none that can be found.
   "exits 2 when the main worktree cannot be found, as with a git folder kept elsewhere"->test(
@@ -1144,47 +1201,62 @@ let repositoryFrom = (~ignore, ~committed, ~written) => {
       "yes for the staged changes",
       [],
       repository => repository->stage("config.js", `const key = "${secret}";\n`),
-      (Some(1), `yes: a value of .env, .env.local is in the staged changes. ${advice}`),
+      _ =>
+        yes(
+          `yes: a value of .env, .env.local is in the staged changes. ${advice}`,
+          ".env.local"->keyStaged,
+        ),
     ),
     (
       "no for the staged changes",
       [],
       repository => repository->stage("config.js", `const key = "another";\n`),
-      (Some(0), "no: no value of .env, .env.local is in the staged changes"),
+      _ => (Some(0), "no: no value of .env, .env.local is in the staged changes"),
     ),
     (
       "yes for the tracked files",
       ["--tree"],
       repository => repository->commit("config.js", `const key = "${second}";\n`),
-      (
-        Some(1),
-        `yes: a value of .env, .env.local is in the tracked files and the staged changes. ${advice}`,
-      ),
+      _ =>
+        yes(
+          `yes: a value of .env, .env.local is in the tracked files and the staged changes. ${advice}`,
+          ["  the value of KEY in .env:", "    config.js, line 1"],
+        ),
     ),
     (
       "no for the tracked files",
       ["--tree"],
       repository => repository->commit("config.js", `const key = "another";\n`),
-      (Some(0), "no: no value of .env, .env.local is in the tracked files and the staged changes"),
+      _ => (
+        Some(0),
+        "no: no value of .env, .env.local is in the tracked files and the staged changes",
+      ),
     ),
     (
       "yes for a range of commits",
       ["--commits", "HEAD~1..HEAD"],
       repository => repository->commit("config.js", `const key = "${secret}";\n`),
-      (Some(1), `yes: a value of .env, .env.local is in the 1 commit of HEAD~1..HEAD. ${advice}`),
+      repository =>
+        yes(
+          `yes: a value of .env, .env.local is in the 1 commit of HEAD~1..HEAD. ${advice}`,
+          [
+            "  the value of KEY in .env.local:",
+            `    commit ${repository->short("HEAD")}: config.js, line 1`,
+          ],
+        ),
     ),
     (
       "no for a range of commits",
       ["--commits", "HEAD~1..HEAD"],
       repository => repository->commit("config.js", `const key = "another";\n`),
-      (Some(0), "no: no value of .env, .env.local is in the 1 commit of HEAD~1..HEAD"),
+      _ => (Some(0), "no: no value of .env, .env.local is in the 1 commit of HEAD~1..HEAD"),
     ),
   ]->Array.forEach(((answer, args, change, expected)) =>
     `${answer}: the same line and exit`->test(
       () => {
         let repository = rooted()
         repository->change
-        repository->said(args)->expect->toEqual(expected)
+        repository->said(args)->expect->toEqual(repository->expected)
       },
     )
   )

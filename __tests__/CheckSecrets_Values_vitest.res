@@ -80,3 +80,74 @@ let hashed = "abcd#made-up-0123456789"
     ["1", "8080", ""]->lookedFor->expect->toEqual([])
   })
 })
+
+// What a "yes" tells a value by: the name of its variable, or the number of its line.
+"check-secrets, what tells a value of an env file"->describe(() => {
+  let named = CheckSecrets_Values.namedOf
+  let variable = (name, value): CheckSecrets_Values.named => {name: Variable(name), value}
+  let line = (line, value): CheckSecrets_Values.named => {name: Line(line), value}
+  "the name of its variable, for the parser's value and for the shell's"->test(() => {
+    `KEY=${secret}\n`->named->expect->toEqual([variable("KEY", secret), variable("KEY", secret)])
+  })
+  "the name without export, quotes and the spaces around the equals sign"->test(() => {
+    `  export KEY = "${secret}"  # a made-up account\n`
+    ->named
+    ->expect
+    ->toEqual([variable("KEY", secret), variable("KEY", secret)])
+  })
+  "the name of each of two variables that have one value"->test(() => {
+    `KEY=${secret}\nCOPY='${secret}'\n`
+    ->named
+    ->Array.filterMap(
+      ({name, value}) =>
+        switch name {
+        | Variable(name) if value == secret => Some(name)
+        | _ => None
+        },
+    )
+    ->Set.fromArray
+    ->Set.toArray
+    ->Array.toSorted(String.compare)
+    ->expect
+    ->toEqual(["COPY", "KEY"])
+  })
+  "a name with a dot or a dash in it, which the parser takes and the shell does not"->test(() => {
+    `my.key-1=${secret}\n`->named->expect->toEqual([variable("my.key-1", secret)])
+  })
+  // What the parser takes for a name there is any text before the `=`: it is not shown.
+  "the number of the line, where what stands before the equals sign is no plain name"->test(() => {
+    `PORT=8080\nsome words here=${secret}\n`
+    ->named
+    ->Array.filter(({value}) => value == secret)
+    ->expect
+    ->toEqual([line(2, secret)])
+  })
+  "the number of the last line that sets such a name, as the parser takes the last"->test(() => {
+    `a b=first-made-up\nPORT=8080\na b=${secret}\n`
+    ->named
+    ->Array.filter(({value}) => value == secret)
+    ->expect
+    ->toEqual([line(3, secret)])
+  })
+  // A line of a value of several lines that looks like one that sets a variable: what
+  // stands before its `=` is a piece of the value, and is never shown as a name.
+  "the number of the line, for a line inside a value of several lines"->test(() => {
+    `KEY="first line\nINNER=${secret}\nlast line"\n`
+    ->named
+    ->Array.filter(({value}) => value == secret)
+    ->expect
+    ->toEqual([line(2, secret)])
+  })
+  "the name of the variable, for the whole of a value of several lines"->test(() => {
+    `KEY="first line\nINNER=${secret}\nlast line"\n`
+    ->named
+    ->Array.filter(({name}) => name == Variable("KEY"))
+    ->Array.length
+    ->expect
+    ->toBe(2)
+  })
+  "the values in the order of what is looked for, with nothing added or left out"->test(() => {
+    let text = `A=first-made-up\nB='second-made-up'\nKEY=${hashed} # a comment\n`
+    text->named->Array.map(({value}) => value)->expect->toEqual(text->CheckSecrets_Values.valuesOf)
+  })
+})
