@@ -1096,6 +1096,45 @@ let shown = (repository, args, text) => {
         false,
       ))
     })
+    // Node's parser takes an indented comment after a quoted value for a name, and the
+    // lines after it for its value.
+    "an indented comment with a quote that is open: the line after it is told by its number"->test(
+      () => {
+        let repository = repositoryOf(
+          Some(`A="1"\n  # OLD="first-part\nPieceSe=${secret}\n# end"\n`),
+        )
+        repository->stage("config.js", `${secret}\n`)
+        repository
+        ->shown([], "PieceSe")
+        ->expect
+        ->toEqual((
+          Some(1),
+          [
+            `yes: a value of .env.local is in the staged changes. ${advice}`,
+            "  the value of line 3 in .env.local:",
+            "    staged: config.js, line 1",
+          ],
+          false,
+        ))
+      },
+    )
+    // In capitals or in small letters, a name is the same name to many a disk.
+    "a new file named after a value in other letters is not shown by its name"->test(() => {
+      let repository = repositoryOf(Some(`KEY=Kq7ZpWx93LmTv\nOTHER=${second}\n`))
+      repository->stage("kq7zpwx93lmtv.txt", `${second}\n`)
+      repository
+      ->shown([], "kq7zpwx93lmtv")
+      ->expect
+      ->toEqual((
+        Some(1),
+        [
+          `yes: a value of .env.local is in the staged changes. ${advice}`,
+          "  the value of OTHER in .env.local:",
+          "    staged: a file whose name is not shown: it is not committed already, and has 8 characters or more in common with the value of KEY in .env.local, line 1",
+        ],
+        false,
+      ))
+    })
     "a key pasted without quotes: no line of it is told by what stands before its ="->test(() => {
       let repository = repositoryOf(
         Some(
@@ -1715,8 +1754,12 @@ let shown = (repository, args, text) => {
       "client-list/new.txt",
       "x/made-up/client-list/2026.csv.gz",
       "a-lient-li-b.txt",
-      // 7 characters in common, and a name of 3.
+      // The same in capitals, which is the same name to many a disk.
+      "CLIENT-LIST.TXT",
+      // 7 characters in common; the characters of the value with something between
+      // them; and a name of 3.
       "x-2026.cs-y",
+      "client-/list.txt",
       "api",
     ]
     ->Array.map(
@@ -1727,7 +1770,16 @@ let shown = (repository, args, text) => {
         ->Option.map(line => line->String.includes(path)),
     )
     ->expect
-    ->toEqual([Some(false), Some(false), Some(false), Some(false), Some(true), Some(true)])
+    ->toEqual([
+      Some(false),
+      Some(false),
+      Some(false),
+      Some(false),
+      Some(false),
+      Some(true),
+      Some(true),
+      Some(true),
+    ])
   })
   // Two values of which nothing is known that tells them apart are two all the same.
   "two values without a name and without a line are two, told by their number"->test(() => {

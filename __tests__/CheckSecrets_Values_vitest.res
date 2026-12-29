@@ -97,8 +97,8 @@ let hashed = "abcd#made-up-0123456789"
     ->expect
     ->toEqual([told("KEY", 2, secret), told("KEY", 2, secret)])
   })
-  "the name without export, quotes, a comment and the spaces before it"->test(() => {
-    `  export KEY="${secret}"  # a made-up account\n`
+  "the name without export, quotes and a comment"->test(() => {
+    `export KEY="${secret}"  # a made-up account\n`
     ->named
     ->expect
     ->toEqual([told("KEY", 1, secret), told("KEY", 1, secret)])
@@ -188,12 +188,16 @@ let hashed = "abcd#made-up-0123456789"
   [
     ("an empty text", ""),
     ("a plain line", "KEY=made-up-0123456789"),
-    ("empty lines and comments", "\n  \n# a comment with a \" and a \\ and a $(\nKEY=made-up\n"),
-    ("export and an indent", "  export KEY=made-up-0123"),
+    ("empty lines and comments", "\n\n# a comment with a \" and a \\ and a $(\n#\nKEY=made-up\n"),
+    ("export and a space before a name with a value", "export KEY=made-up-0123"),
+    ("export before a name with an empty value in quotes", "export KEY=''"),
     ("no value", "KEY="),
     ("no value and a comment", "KEY= # the key of a made-up account"),
-    ("a comment after the value, with anything in it", "KEY=made-up # with a ' and a \" and a \\"),
-    ("spaces at the end of a line after a value", "KEY=made-up  \t"),
+    (
+      "a comment after the value, with anything in it",
+      "KEY=made-up # with a ' and a \" and a \\ in it",
+    ),
+    ("spaces at the end of a line after a value", "KEY=made-up   "),
     ("an address", "URL=https://app:made-up@example.invalid:8443/a/b%20c"),
     ("what base64 is made of", "KEY=abc+DEF/0123=="),
     ("a tilde inside a value", "KEY=made~up,more"),
@@ -206,6 +210,17 @@ let hashed = "abcd#made-up-0123456789"
     `are told with ${what}`->test(() => text->CheckSecrets_Values.namesTold->expect->toBe(true))
   )
   [
+    ("a tab at the end of a line after a value", "KEY=made-up\t"),
+    ("a tab before a comment after a value", "KEY=made-up\t# a comment"),
+    ("an indent before a name", "  KEY=made-up"),
+    ("an indent before a comment", "KEY=made-up\n  # a comment\n"),
+    ("a tab before a comment", "\t# a comment\nKEY=made-up\n"),
+    ("a line of spaces", "KEY=made-up\n  \nOTHER=made-up-2\n"),
+    ("export and a tab", "export\tKEY=made-up"),
+    ("export and two spaces", "export  KEY=made-up"),
+    ("export before a name without a value", "export KEY="),
+    ("a comment that ends with a backslash", "# made-up \\\nKEY=made-up"),
+    ("a comment after a value that ends with a backslash", "KEY=made-up # more \\"),
     ("a double quote that is not closed", `KEY="made-up`),
     ("a single quote that is not closed", `KEY='made-up`),
     ("a quote inside a value without quotes", `KEY=made"up`),
@@ -340,6 +355,80 @@ let hashed = "abcd#made-up-0123456789"
     )
   )
 })
+
+// What a reader makes of a line can depend on the lines before it: two and three lines
+// that the rule takes for whole, one after the other (TestLib_EnvTexts.wholeLines), are
+// given to the readers. Node's parser and the pattern of the dotenv package have to read
+// of them the variables the rule takes them to set, each with the value that stands in
+// its own line, and nothing else; a shell, asked to read and not to run, has to read none
+// of the lines on into the next.
+"check-secrets, lines the rule takes for whole, one after the other, read by the readers"->describe(
+  () => {
+    let texts = Array.fromInitializer(~length=3000, seed => seed->TestLib_EnvTexts.wholeLines)
+    let shells = TestLib_EnvTexts.shells()
+    "are texts whose names are told, in twos and threes, most of which set a variable"->test(() => {
+      (
+        texts->Array.every(lines => `${lines->Array.join("\n")}\n`->CheckSecrets_Values.namesTold),
+        texts->Array.filter(lines => lines->Array.length == 2)->Array.length,
+        texts->Array.filter(lines => lines->TestLib_EnvTexts.assumed != [])->Array.length > 2000,
+      )
+      ->expect
+      ->toEqual((true, 1500, true))
+    })
+    "are read by Node's parser as the variables and the values the rule takes them for"->test(
+      () => {
+        texts
+        ->Array.filter(
+          lines => lines->TestLib_EnvTexts.nodeReads != lines->TestLib_EnvTexts.assumed,
+        )
+        ->expect
+        ->toEqual([])
+      },
+    )
+    "are read by the pattern of the dotenv package as the same"->test(() => {
+      texts
+      ->Array.filter(
+        lines => lines->TestLib_EnvTexts.dotenvReads != lines->TestLib_EnvTexts.assumed,
+      )
+      ->expect
+      ->toEqual([])
+    })
+    shells->Array.forEach(shell =>
+      `are read by ${shell} line by line, none on into the next`->test(
+        () => {
+          texts
+          ->Array.slice(~start=0, ~end=120)
+          ->Array.filter(lines => shell->TestLib_EnvTexts.shellReadsOnAmong(lines))
+          ->expect
+          ->toEqual([])
+        },
+      )
+    )
+    // The other way round: what Node's parser makes of a comment depends on the lines
+    // before it, and the question finds that. The second line is one the rule does not
+    // take for whole.
+    [
+      (
+        "an indented comment after a quoted value",
+        [`A="1"`, `  # OLD="first-part`, "PieceSe=moretext123", `# end"`],
+      ),
+      ("an indented comment after a comment", ["# a comment", "  # OLD= ", "PieceSe=moretext123"]),
+      ("export and a tab", ["export\tKEY=made-up"]),
+      ("export before a name without a value", ["export KEY="]),
+    ]->Array.forEach(((what, lines)) =>
+      `Node's parser does read ${what} otherwise, and the rule does not take it for whole`->test(
+        () => {
+          (
+            `${lines->Array.join("\n")}\n`->CheckSecrets_Values.namesTold,
+            lines->TestLib_EnvTexts.nodeReads == lines->TestLib_EnvTexts.assumed,
+          )
+          ->expect
+          ->toEqual((false, false))
+        },
+      )
+    )
+  },
+)
 
 // Random texts (TestLib_EnvTexts): of none of them a name is told that some reading
 // counts as part of a value. The same texts in every run.

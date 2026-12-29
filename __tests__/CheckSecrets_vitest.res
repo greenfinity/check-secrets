@@ -724,10 +724,13 @@ let feed = (text, search: CheckSecrets_Searcher.t) => search.feed(text->NodeJs.B
   })
 })
 
-// The two guards of the status of a "yes", each by itself: a process of node that loads
-// the compiled check, calls one of them, and does what the guard is there for. The cases
-// of the command above show the two together, where one stands in for the other.
-"check-secrets, what keeps the status of a yes, each guard by itself"->describe(() => {
+// What keeps the status of a "yes" when something is thrown that nothing catches, or when
+// the process has nothing left to do before it came to its end: a process of node that
+// loads the compiled check, calls the guard, and does what the guard is there for. That
+// the check calls the guard is shown by the command itself, with its output closed
+// (CheckSecrets_Report_vitest): what a process is told of a closed output is an error
+// nobody takes, and without the guard that ends it with another status.
+"check-secrets, what keeps the status of a yes"->describe(() => {
   // How a process of node ended that ran this code, and what it wrote as errors.
   let ended = code => {
     let result =
@@ -743,20 +746,6 @@ let feed = (text, search: CheckSecrets_Searcher.t) => search.feed(text->NodeJs.B
       )
     (result.status, result.stderr)
   }
-  // An output that tells of an error nobody takes ends the process, with a trace.
-  "an error of the output ends nothing once it is taken"->test(() => {
-    ended(`check.writeWhateverBecomesOfIt();
-process.stdout.emit("error", new Error("made up"));
-process.stderr.emit("error", new Error("made up"));
-process.exitCode = 7;`)
-    ->expect
-    ->toEqual((Some(7), ""))
-  })
-  "the same error ends the process where it is not taken"->test(() => {
-    let (status, said) = ended(`process.stdout.emit("error", new Error("made up"));
-process.exitCode = 7;`)
-    (status, said->String.includes("made up"))->expect->toEqual((Some(1), true))
-  })
   "what is thrown and not caught ends the process with the status of the answer, and no word"->test(
     () => {
       ended(

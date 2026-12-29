@@ -36,18 +36,27 @@ let shortest = 8
 //
 // So the rule lists nothing that makes a reader go on. It says what a line may be made
 // of, and takes every other line for one that some reader may read past (`whole` below):
-//   - nothing, or a comment: `#` and printable ASCII after it;
+//   - nothing at all, or a comment: `#` as the first character of the line, printable
+//     ASCII after it, and no backslash at its end;
 //   - a name of letters, digits and `_`, a `=`, and a value that is
 //       - empty; or
 //       - without quotes, and made of letters, digits and `_ . - / : @ + = , % ~`
 //         only, the `~` not as its first character; or
 //       - in single or in double quotes, and made of the same and of spaces only;
-//     then nothing, or a comment after a space; after a value that is not empty,
-//     spaces may end the line, and after an empty one they may not: Node's parser reads
-//     on from `KEY=` and a space, and takes the next line for the value. The name may be
-//     indented and have `export` before it. Nothing stands between the name, the `=` and the value: with a
-//     space there, a shell takes the name for a command, and a name like `while` for
-//     the beginning of one that goes on.
+//     then nothing, or such a comment after a space; after a value that is not empty,
+//     spaces may end the line (no tab: a Node of some time ago, 22.12, reads a tab there
+//     as a part of the value), and after an empty one they may not: Node's parser reads
+//     on from `KEY=` and a space, and takes the next line for the value. The name is
+//     the first thing in its line, or `export` and one space are, before a name with a
+//     value that is not empty: after `export` and a tab, and before a name without a
+//     value, Node's parser takes `export` for a part of the name. Nothing stands between
+//     the name, the `=` and the value: with a space there, a shell takes the name for a
+//     command, and a name like `while` for the beginning of one that goes on.
+// Nothing stands before a comment or a name, no space and no tab: Node's parser does not
+// always pass over what a line is indented by, and after a comment or a quoted value it
+// takes an indented comment for a name, and what follows it for its value. A comment
+// does not end with a backslash, because make carries such a comment on into the next
+// line.
 // Why these characters and no other: each of them is one that the values of env files
 // are full of (names, numbers, paths, addresses, hosts with a port, what base64 and a
 // percent sign encode), and none of them is read by a shell, by Node's parser or by a
@@ -67,7 +76,8 @@ let shortest = 8
 // The rule is tried on real readers, not on a description of them: the suite asks the
 // shells of the machine (bash, dash and zsh, to read and not to run), Node's parser and
 // the pattern of the dotenv package whether any of them reads past a line the rule takes
-// for whole (CheckSecrets_Values_vitest).
+// for whole, of such lines one by one and of two and three of them one after the other
+// (CheckSecrets_Values_vitest).
 //
 // What this cannot see: a value of several lines every line of which is by itself such a
 // line. That is, to every reader, a file of that many variables.
@@ -87,12 +97,13 @@ type named = {
   let comment = /(^|\s)#/
   let exported = /^export\s+/
 
-  // A line that is nothing, or a comment.
-  let nothing = /^[ \t]*(?:#[\x20-\x7e\t]*)?$/
+  // A line that is nothing, or a comment: from its first character on, and not ending
+  // with a backslash.
+  let nothing = /^(?:#(?:[\x20-\x7e\t]*[\x20-\x5b\x5d-\x7e\t])?)?$/
 
   // A line that sets a variable and is a whole line of its own to whatever reads it:
   // the rule above, and nothing else.
-  let whole = /^[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)=(?:(?:[A-Za-z0-9_.\-\/:@+=,%][A-Za-z0-9_.\-\/:@+=,%~]*|'[A-Za-z0-9_.\-\/:@+=,%~ ]*'|"[A-Za-z0-9_.\-\/:@+=,%~ ]*")(?:[ \t]+#[\x20-\x7e\t]*|[ \t]*)|(?:[ \t]+#[\x20-\x7e\t]*)?)$/
+  let whole = /^(?:(?:export )?([A-Za-z_][A-Za-z0-9_]*)=(?:[A-Za-z0-9_.\-\/:@+=,%][A-Za-z0-9_.\-\/:@+=,%~]*|'[A-Za-z0-9_.\-\/:@+=,%~ ]*'|"[A-Za-z0-9_.\-\/:@+=,%~ ]*")(?: +#(?:[\x20-\x7e\t]*[\x20-\x5b\x5d-\x7e\t])?| *)|([A-Za-z_][A-Za-z0-9_]*)=(?: +#(?:[\x20-\x7e\t]*[\x20-\x5b\x5d-\x7e\t])?)?)$/
 
   // What the parser does not count as a part of a name: it takes every carriage return
   // out of the text before it reads it, and what stands before a name it leaves.
@@ -207,7 +218,12 @@ let namedOf = text => {
       | None => setBy->Map.set(name, [(index + 1, rest)])
       }
     )
-    whole->RegExp.exec(line)->Option.forEach(result => names->Set.add(result->caught(0)))
+    // The name of a line with a value, or that of a line with none.
+    whole
+    ->RegExp.exec(line)
+    ->Option.forEach(result =>
+      names->Set.add(result->caught(0) == "" ? result->caught(1) : result->caught(0))
+    )
   })
   // The line of a value of the parser's: the last line that sets its name and has, after
   // its `=`, how the value begins. The parser takes the last of the lines that set a

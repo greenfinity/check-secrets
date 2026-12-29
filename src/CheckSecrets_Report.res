@@ -32,9 +32,10 @@
 // when it is known that showing it publishes nothing. What a name can give away is a
 // piece of a value, so the question is the same for every name: does it have something
 // in common with a value that is looked for, whichever value? "In common" is a run of
-// 8 characters or more that stands in the name and in the value, anywhere in either: 8
-// is the length from which a value is looked for at all. A name shorter than that has
-// nothing in common with any value.
+// 8 characters or more that stands in the name and in the value, anywhere in either,
+// in capitals or in small letters: 8 is the length from which a value is looked for at
+// all. A name shorter than that has nothing in common with any value, and neither has
+// one that has the characters of a value with something between them.
 //   - The name of a variable comes from an env file, of which nothing is public. It is
 //     shown when it has nothing in common with a value. Or else the number of its line
 //     is.
@@ -179,7 +180,9 @@ let common = CheckSecrets_Values.shortest
       if at > last {
         None
       } else {
-        switch known.runs->Map.get(name->String.slice(~start=at, ~end=at + common)) {
+        switch known.runs->Map.get(
+          name->String.slice(~start=at, ~end=at + common)->String.toLowerCase,
+        ) {
         | Some(target) => Some(target)
         | None => from(at + 1)
         }
@@ -401,7 +404,7 @@ let common = CheckSecrets_Values.shortest
       )
       values->Array.forEach(value =>
         for at in 0 to value->String.length - common {
-          let run = value->String.slice(~start=at, ~end=at + common)
+          let run = value->String.slice(~start=at, ~end=at + common)->String.toLowerCase
           if !(runs->Map.has(run)) {
             runs->Map.set(run, index)
           }

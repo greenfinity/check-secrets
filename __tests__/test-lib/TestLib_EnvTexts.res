@@ -147,7 +147,7 @@ let make = seed => {
     | 0 | 1 | 2 | 3 => [`${name()}=${value()}`]
     | 4 => [`export ${name()}=${value()} # ${word()}`]
     | 5 => [`${name()} = "${value()} ${value()}"`]
-    | 6 => [`  ${name()}='${value()} ${value()}'  # ${word()} "${word()}" \\ $(${word()}`]
+    | 6 => [`${name()}='${value()} ${value()}'  # ${word()} "${word()}" \\ $(${word()}`]
     | 7 => [`# ${word()}=${word()}`, ""]
     // A value of several lines in quotes, a line of it like one that sets a variable.
     | 8 => [`${name()}="${value()}`, `${value()}=${value()}`, `${value()}"`]
@@ -213,8 +213,15 @@ let wholeLine = seed => {
   let some = (length, character) => Array.fromInitializer(~length, _ => character())->Array.join("")
   let character = () => pick(6) == 0 ? any() : allowed->String.charAt(pick(allowed->String.length))
   let candidate = () =>
-    if pick(12) == 0 {
-      `${among(["", "  ", "\t"])}#${some(pick(24), any)}`
+    if pick(10) == 0 {
+      `${among(["", "", "  ", "\t"])}#${some(pick(24), any)}`
+    } else if pick(8) == 0 {
+      // A comment that looks like a line that sets a variable, or like the end of a
+      // value: what a reader could take for one.
+      `${among(["", "", "", "  ", "\t"])}#${among(["", " "])}${among([
+          `OLD=${among(["", "'", "\""])}${some(pick(6), character)}${among(["", "", " ", "\\"])}`,
+          `end${among(["'", "\"", "`", ""])}`,
+        ])}`
     } else if pick(40) == 0 {
       among(["", "   ", "\t"])
     } else {
@@ -278,6 +285,58 @@ let wholeLine = seed => {
 // written down here as test data, after the package's source, and not taken from an
 // installed copy of it. The package itself is not used and not installed.
 let dotenvLine = /(?:^|^)\s*(?:export\s+)?([\w.-]+)(?:\s*=\s*?|:\s+?)(\s*'(?:\\'|[^'])*'|\s*"(?:\\"|[^"])*"|\s*`(?:\\`|[^`])*`|[^#\r\n]+)?\s*(?:#.*)?(?:$|$)/gm
+
+// Two or three lines that the rule takes for whole, one after the other: what a reader
+// makes of a line can depend on the lines before it.
+let wholeLines = seed =>
+  Array.fromInitializer(~length=2 + seed->Int.mod(2), index =>
+    wholeLine(seed * 3 + index + 1000000)
+  )
+
+%%private(
+  let sets = /^(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$/
+  let caught = (result, group) =>
+    result->RegExp.Result.matches->Array.get(group)->Option.flatMap(text => text)->Option.getOr("")
+
+  // As readers are compared: by name, each name with the value it has last.
+  let sorted = entries =>
+    entries
+    ->Dict.fromArray
+    ->Dict.toArray
+    ->Array.toSorted(((one, _), (other, _)) => String.compare(one, other))
+)
+
+// What the rule takes these lines to set: of each line that sets a variable the name and
+// the value that stands in that line, between its quotes or up to the first space.
+let assumed = lines =>
+  lines
+  ->Array.filterMap(line =>
+    sets
+    ->RegExp.exec(line)
+    ->Option.map(result => {
+      let rest = result->caught(1)
+      (
+        result->caught(0),
+        switch rest->String.slice(~start=0, ~end=1) {
+        | ("'" | "\"") as quote =>
+          rest->String.slice(~start=1, ~end=rest->String.indexOfFrom(quote, 1))
+        | _ =>
+          rest
+          ->String.split(" ")
+          ->Array.get(0)
+          ->Option.getOr("")
+          ->String.split("\t")
+          ->Array.get(0)
+          ->Option.getOr("")
+        },
+      )
+    })
+  )
+  ->sorted
+
+// What Node's parser reads of these lines.
+let nodeReads = lines =>
+  `${lines->Array.join("\n")}\n`->NodeJsGaps.Util.parseEnv->Dict.toArray->sorted
 
 // The line that is put after a line to see whether what reads the two reads the first
 // one on into the second.
@@ -349,3 +408,41 @@ let shellReadsOn = (name, line) =>
     `if true; then\n:\n${line}\nfi\n`,
     `if true; then\n:\n${line}\n${after}\nfi\n`,
   ]->Array.some(script => shell(name, script).status->Nullable.toOption != Some(0))
+
+// What the dotenv pattern reads of these lines, the way the package goes on with what
+// the pattern caught: the value without the spaces around it and without the quotes it
+// stands in.
+let dotenvReads = lines => {
+  let text = `${lines->Array.join("\n")}\n`->String.replaceRegExp(/\r\n?/g, "\n")
+  dotenvLine->RegExp.setLastIndex(0)
+  let rec all = found =>
+    switch dotenvLine->RegExp.exec(text) {
+    | Some(result) =>
+      let value = result->caught(1)->String.trim
+      let first = value->String.slice(~start=0, ~end=1)
+      all(
+        found->Array.concat([
+          (
+            result->caught(0),
+            value->String.length > 1 &&
+            (first == "'" || first == "\"" || first == "`") &&
+            value->String.endsWith(first)
+              ? value->String.slice(~start=1, ~end=-1)
+              : value,
+          ),
+        ]),
+      )
+    | None => found
+    }
+  all([])->sorted
+}
+
+// Whether a shell reads one of these lines on into the next: each line in its turn is
+// the last one before the `fi`.
+let shellReadsOnAmong = (name, lines) =>
+  lines->Array.someWithIndex((_, index) =>
+    shell(
+      name,
+      `if true; then\n:\n${lines->Array.slice(~start=0, ~end=index + 1)->Array.join("\n")}\nfi\n`,
+    ).status->Nullable.toOption != Some(0)
+  )
