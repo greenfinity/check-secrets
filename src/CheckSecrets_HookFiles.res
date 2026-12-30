@@ -484,15 +484,19 @@ type placed =
   // Why a line outside the block cannot stand in a hook file with the block: None when
   // nothing in it says so.
   let wrongIn = (line, hook) =>
-    if ending->RegExp.test(line) || sourcing->RegExp.test(line) {
+    if ending->RegExp.test(line) {
       Some(
-        "has a word that can end the hook, or hand it over, before its last line (exit, exec, return, eval, source or a `.` of its own, trap, kill): whether the block is reached, and the hook exits with its status, is not guessed at",
+        "has a word that can end the hook, or hand it over, before its last line (exit, exec, return, eval, source, trap, kill): whether the block is reached, and the hook exits with its status, is not guessed at",
+      )
+    } else if sourcing->RegExp.test(line) {
+      Some(
+        "has a `.` as a word of its own before another word. That is the command that reads a file into the hook, and the file can end the hook. Where a command begins is not read, so a dot that is an argument is refused as well (`eslint . --fix`, `find . -name a-file`): such a step goes into a script of the project's own, which the hook file runs",
       )
     } else if line->String.includes("<<") {
       Some("has a here-document, which can take the lines below it for its text")
     } else if status->RegExp.test(line->String.replaceRegExp(statusToOne, "$1")) {
       Some(
-        "has the word `status` otherwise than as `status=1`: whether it sets the status of the hook, which the block set, is not guessed at",
+        "has the word `status` otherwise than as `status=1`, a word of its own: with a space before it, or the start of the line, and a space, a `;` or the end of the line after it (`a-step || status=1`). Whether another form sets the status of the hook, which the block set, is not guessed at",
       )
     } else if (
       hook == PrePush &&
@@ -508,8 +512,11 @@ type placed =
 
   // Whether the hook file of these lines is one in which the blocks, which stand at
   // these places (from the first marker line to the last, in their order), are reached
-  // and the status is kept: Ok, or why not.
-  let framed = (lines, hook, ~places, ~parses) => {
+  // and the status is kept: Ok, or why not. The lines are those the installer would
+  // write; a reason names a line by the number it has in the file as it is, which
+  // `numbers` has for each line that is in that file (counted from 0).
+  let framed = (lines, hook, ~places, ~numbers, ~parses) => {
+    let numberOf = index => numbers->Array.get(index)->Option.getOr(index) + 1
     let silent = lines->silences
     let isSilent = index => silent->Array.get(index)->Option.getOr(true)
     let between = (from, to_) =>
@@ -537,7 +544,7 @@ type placed =
             ? None
             : line
               ->wrongIn(hook)
-              ->Option.map(why => `line ${(index + 1)->Int.toString} ${why}`)
+              ->Option.map(why => `line ${index->numberOf->Int.toString} ${why}`)
         )
         ->Array.findMap(found => found)
       let aboves =
@@ -570,6 +577,12 @@ type placed =
     }
   }
 
+  // What the installer would write is made of lines of the file, each with the place it
+  // has there (counted from 0), and of lines of the installer's own, which have none
+  // (-1).
+  let own = lines => lines->Array.map(line => (line, -1))
+  let texts = lines => lines->Array.map(((line, _)) => line)
+
   // A block put into lines that have none of it, before the line at this place, with an
   // empty line on either side of it.
   let put = (lines, part, ~before) => {
@@ -578,15 +591,15 @@ type placed =
     above
     ->Array.concat(
       switch above->Array.at(-1) {
-      | Some("") | None => []
-      | Some(_) => [""]
+      | Some(("", _)) | None => []
+      | Some(_) => [""]->own
       },
     )
-    ->Array.concat(part->marked)
+    ->Array.concat(part->marked->own)
     ->Array.concat(
       switch below->Array.get(0) {
-      | Some("") => []
-      | Some(_) | None => [""]
+      | Some(("", _)) => []
+      | Some(_) | None => [""]->own
       },
     )
     ->Array.concat(below)
@@ -602,20 +615,20 @@ type placed =
     }
 
   // The lines with this block as this version writes it: written again where it
-  // stands, or put in where it goes. An Error when the file has not the line the block
-  // goes by.
+  // stands, between its marker lines, which stay, or put in where it goes. An Error
+  // when the file has not the line the block goes by.
   let withPart = (lines, part) =>
-    switch lines->placeOf(part) {
+    switch lines->texts->placeOf(part) {
     | Error() => Error(shape)
     | Ok(Some((from, to_))) =>
       Ok(
         lines
         ->Array.slice(~start=0, ~end=from + 1)
-        ->Array.concat(part.lines)
+        ->Array.concat(part.lines->own)
         ->Array.concat(lines->Array.slice(~start=to_)),
       )
     | Ok(None) =>
-      switch (part.where, lines->placesOf("status=0"), lines->placeOfExit) {
+      switch (part.where, lines->texts->placesOf("status=0"), lines->texts->placeOfExit) {
       | (AtTheTop, [status], Some(_)) => Ok(lines->put(part, ~before=status + 1))
       | (AtTheEnd, _, Some(exit)) => Ok(lines->put(part, ~before=exit))
       | _ => Error(shape)
@@ -629,8 +642,9 @@ type placed =
 // line, after the steps the file has; the one of pre-push that reads the lines of the
 // push right below `status=0`, before them. Never anywhere else. And only a file in
 // which the blocks do their work, as far as its text tells (the conditions are above
-// `framed`): any other is left as it is. `parses` says whether bash reads a text as
-// whole commands, without running any.
+// `framed`): any other is left as it is, and the reason names the line it is about by
+// its number in the file as it is. `parses` says whether bash reads a text as whole
+// commands, without running any.
 let place = (file, hook, project, ~parses) =>
   switch file {
   | None => Created(whole(hook, project))
@@ -652,18 +666,25 @@ let place = (file, hook, project, ~parses) =>
             : ""}`,
       )
     } else {
-      switch parts->Array.reduce(Ok(lines), (lines, part) =>
-        lines->Result.flatMap(lines => lines->withPart(part))
-      ) {
+      switch parts->Array.reduce(Ok(lines->Array.mapWithIndex((line, index) => (line, index))), (
+        lines,
+        part,
+      ) => lines->Result.flatMap(lines => lines->withPart(part))) {
       | Error(reason) => left(reason)
-      | Ok(written) =>
+      | Ok(numbered) =>
+        let written = numbered->texts
         let places = parts->Array.filterMap(part =>
           switch written->placeOf(part) {
           | Ok(place) => place
           | Error() => None
           }
         )
-        switch written->framed(hook, ~places, ~parses) {
+        switch written->framed(
+          hook,
+          ~places,
+          ~numbers=numbered->Array.map(((_, number)) => number),
+          ~parses,
+        ) {
         | Error(reason) => left(reason)
         | Ok() if written == lines => Unchanged
         | Ok() => has ? Replaced(written->Array.join("\n")) : Added(written->Array.join("\n"))

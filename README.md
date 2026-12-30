@@ -340,7 +340,7 @@ The command is looked for by the hook file, since a hook has to find the package
    - neither the line above a block nor the line above the last line ends with a backslash, which would join the next line to it. A line that follows a line ending with a backslash is no comment, whatever it begins with;
    - bash reads what stands above each block as whole commands, and what stands above the last line as well (`bash -n`, which runs nothing): none of them is inside something that is opened above it and closed below, an `if`, a function, a quote.
 
-   The words are looked for wherever they stand in a line, in a string as well, and not where a command can begin: where that is, only a reader of the shell's whole grammar knows, and a list of such places has gaps. So some lines that do no harm are not taken either: a `.` that is an argument before another word (`find . -name a-file`), and `status` in any other use than `status=1` (`git status`, `"${status}"`, a file named `tools/status-of`). A name that only has one of the other words in it (`tools/exec-step`) is taken.
+   The words are looked for wherever they stand in a line, in a string as well, and not where a command can begin: where that is, only a reader of the shell's whole grammar knows, and a list of such places has gaps. So some lines that do no harm are not taken either: a `.` that is an argument before another word (`find . -name a-file`, a linter run on the whole project as `npx eslint . --max-warnings 0`), and `status` in any other use than `status=1` (`git status`, `"${status}"`, a file named `tools/status-of`), or as a `status=1` that is no word of its own: it has a space before it and a space, a `;` or the end of the line after it, so `a-step || status=1` and not `a-step||status=1`. The reason that is printed says which of these it is, with the number the line has in the file. A name that only has one of the other words in it (`tools/exec-step`) is taken.
 
 
    So a step of the project's may be any commands that keep to this, conditions and loops among them, above the block of the check or below it (in `pre-push`: below the block that reads the lines). What a step needs beyond this it has in a script of its own, which the step runs: there nothing of the above holds.
@@ -352,18 +352,24 @@ The command is looked for by the hook file, since a hook has to find the package
    PATH="${node_bin:+${node_bin}:}${PATH}"
    ```
 
-   with `tools/node-bin`, a file of the project's that can be run:
+   with `tools/node-bin`, a file of the project's that can be run, in a folder beside its `.nvmrc`:
 
    ```sh
    #!/usr/bin/env bash
    # The folder of the project's node, for the hooks: nvm is loaded here, in a
-   # process of its own, and not in the hook file.
+   # process of its own, and not in the hook file. nvm looks for the .nvmrc from
+   # the folder it is run in upwards, and a hook runs at the top of the
+   # repository: so into the folder of the project first, which this file's
+   # folder is in.
+   cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit
    . "${NVM_DIR:-${HOME}/.nvm}/nvm.sh" > /dev/null 2>&1 && nvm use > /dev/null 2>&1 && dirname "$(command -v node)"
    ```
 
+   That holds for a project at the top of the repository and for one in a folder below it, where the hook file's line names the script with that folder (`.../web/tools/node-bin`). Without the `cd`, a project whose `.nvmrc` is in a folder below the top would have nothing printed.
+
    With nothing printed the `PATH` stays as it was, and the block refuses for want of node, with what to run.
 
-   **The conditions guard against mistakes, not against intent.** They read the text of the file, and not what the shell makes of it. What is written so as not to be read, or is no word of the list, is not seen: a word with a part of it quoted or escaped (`e\xit 0`, `"." a-file`); code in the lines of a quote that begin with a `#`, which are taken for comments; a `set -n`, after which the shell runs nothing; a first line that names something else than a shell to run the file, which is taken for a comment like any `#!` line; a command of the project's that ends the hook by other means. Whoever writes one of these into a hook file has decided that the hook does not check, as with `--no-verify`.
+   **The conditions guard against mistakes, not against intent.** They read the text of the file, and not what the shell makes of it. What is written so as not to be read, or is no word of the list, is not seen: a word with a part of it quoted or escaped (`e\xit 0`, `"." a-file`), split over two lines by a backslash, or put together from parts (`"${a}${b}"`); code in the lines of a quote that begin with a `#`, which are taken for comments; a `set -n`, after which the shell runs nothing; a first line that names something else than a shell to run the file, which is taken for a comment like any `#!` line; a command of the project's that ends the hook by other means. Whoever writes one of these into a hook file has decided that the hook does not check, as with `--no-verify`.
 3. **It fills in the project's values:** the folder it was run in, from the top of the repository; what a person runs for the project's node, `nvm use` where an `.nvmrc` is; what a person runs for its packages, by the lock file that is there (`yarn install`, `pnpm install`, `npm install`, `bun install`; `npm install` where there is none). Each is looked for in the folder it was run in and in those above it, up to the top. They are the words of the hook's messages, and decide nothing.
 4. **It prints one line for each file:** `created`, `updated`, `unchanged`, or `to be pasted by hand`; of a file that has the block where the hook may not reach it, that this is so, and why. A file that git could not run is made executable. It exits with 0 when both files have the block where it does its work, with 1 when one has not, and with 2 when it could do nothing, with the reason.
 5. **What it does not write, it does not change.** A hook file is handled as its bytes: a line of the project's that is no UTF-8 comes out as it went in. The new file is written beside the old one and then takes its name, with its mode: a write that stops halfway (a full disk, a limit) leaves the hook that was there, whole.

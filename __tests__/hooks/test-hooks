@@ -1647,9 +1647,14 @@ ln -s "${script}" node_modules/.bin/check-secrets-hook
 # folder of node in it.
 new_repo sourcing
 mkdir -p web/tools
-printf 'NODE_BIN=%s\n' "$(dirname "$(command -v node)")" > web/tools/node.sh
-printf '%s\n' '#!/usr/bin/env bash' '. "$(dirname "${BASH_SOURCE[0]}")/node.sh"' 'printf %s "${NODE_BIN}"' > web/tools/node-bin
+# The stand-in of nvm: like `nvm use`, it goes by a file of the folder it is
+# run in (nvm looks for its .nvmrc from there upwards), and the project's is
+# in web/. A hook runs at the top of the repository, so the script changes
+# into the folder of the project first, as the README's does.
+printf 'use_node() {\n  [ -f .nvmrc ] || return 1\n  NODE_BIN=%s\n}\n' "$(dirname "$(command -v node)")" > web/tools/node.sh
+printf '%s\n' '#!/usr/bin/env bash' 'cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit' '. tools/node.sh > /dev/null 2>&1 && use_node > /dev/null 2>&1 && printf %s "${NODE_BIN}"' > web/tools/node-bin
 chmod +x web/tools/node-bin
+is "the script of the project's, run at the top of the repository: it names the folder of node" "$(dirname "$(command -v node)")" "$(web/tools/node-bin)"
 taken="$(cat web/.githooks/pre-commit)"
 # with_lines <line>...: the pre-commit hook with these lines below the one
 # that sets repo_root.
@@ -1698,7 +1703,7 @@ is "a sourced file that ends the script of the project's: no commit" "${before}"
 with_lines 'if [ -s "${repo_root}/web/tools/node.sh" ]; then . "${repo_root}/web/tools/node.sh"; fi'
 run bash -c 'cd web && node "$1" install-hooks --check' bash "${tool}"
 is "hook file that sources a file under a condition: --check answers 1" 1 "${status}"
-has "hook file that sources a file under a condition: says which line, and why" "${out}" "web/.githooks/pre-commit: the block is there, and the text of the file does not tell that the hook reaches it and exits with its status: line 5 has a word that can end the hook, or hand it over, before its last line"
+has "hook file that sources a file under a condition: says which line, and why" "${out}" "web/.githooks/pre-commit: the block is there, and the text of the file does not tell that the hook reaches it and exits with its status: line 5 has a \`.\` as a word of its own before another word. That is the command that reads a file into the hook, and the file can end the hook."
 run bash -c 'cd web && node "$1" install-hooks' bash "${tool}"
 is "hook file that sources a file under a condition: the installer leaves it, 1" 1 "${status}"
 run git commit -m "a value, the sourced file ends the hook"

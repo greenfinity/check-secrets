@@ -241,6 +241,14 @@ let hookCommand = "bin/check-secrets-hook"
       ->expect
       ->toBe(true)
     })
+    // nvm looks for the .nvmrc from the folder it is run in, and a hook runs at the top
+    // of the repository: the script goes into the folder of the project first.
+    "the script they run changes into the folder of the project before it loads node"->test(() => {
+      readme
+      ->String.includes(`   cd "$(dirname "\${BASH_SOURCE[0]}")/.." || exit\n   . "\${NVM_DIR:-\${HOME}/.nvm}/nvm.sh" > /dev/null 2>&1 && nvm use > /dev/null 2>&1 && dirname "$(command -v node)"\n`)
+      ->expect
+      ->toBe(true)
+    })
     "stand above the block in a hook file the installer takes, and --check answers 0 for"->test(
       () => {
         let project: CheckSecrets_HookFiles.project = {folder: "", node: "", install: "npm install"}

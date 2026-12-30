@@ -21,6 +21,7 @@ let which = reason =>
   [
     ("of the shape", "shape"),
     ("a word that can end the hook", "ends"),
+    ("a `.` as a word of its own", "dot"),
     ("here-document", "here-document"),
     ("has the word `status`", "status"),
     ("has the word `refs`", "refs"),
@@ -489,7 +490,9 @@ let framedPush = `#!/bin/bash\n\nstatus=0\n\n${stepOfPush}\n\nexit "\${status}"\
 // over, before it comes to its last line: a block put before that line might never be
 // reached. Whether it would be is not guessed at.
 "the hook files, a file of the frame in which the last line may not be reached"->describe(() => {
-  let ended = "has a word that can end the hook, or hand it over, before its last line (exit, exec, return, eval, source or a `.` of its own, trap, kill): whether the block is reached, and the hook exits with its status, is not guessed at"
+  let ended = "has a word that can end the hook, or hand it over, before its last line (exit, exec, return, eval, source, trap, kill): whether the block is reached, and the hook exits with its status, is not guessed at"
+  // The reason says what else is refused by it, and what a step does then.
+  let dotted = "has a `.` as a word of its own before another word. That is the command that reads a file into the hook, and the file can end the hook. Where a command begins is not read, so a dot that is an argument is refused as well (`eslint . --fix`, `find . -name a-file`): such a step goes into a script of the project's own, which the hook file runs"
   // A file of the frame with these lines as its steps.
   let having = steps => `#!/bin/bash\nstatus=0\n${steps}\nexit "\${status}"\n`
   [
@@ -498,6 +501,18 @@ let framedPush = `#!/bin/bash\n\nstatus=0\n\n${stepOfPush}\n\nexit "\${status}"\
     ("an exec", "exec a-tool run pre-commit"),
     ("an exec under a condition", "if command -v a-tool > /dev/null; then exec a-tool; fi"),
     ("a function that returns", "a_step() { a-tool || return 1; }\na_step || status=1"),
+    ("a file that is sourced by the other name", "source ./tools/steps.sh"),
+    ("a text that is run", `eval "\${STEPS}"`),
+    ("a trap", "trap 'status=0' EXIT"),
+    ("a signal to a process", "kill -TERM $$"),
+  ]->Array.forEach(((what, steps)) =>
+    `with ${what}, the block is not put in`->test(
+      () => {
+        Some(having(steps))->place(PreCommit, below)->expect->toEqual(ByHand(`line 3 ${ended}`))
+      },
+    )
+  )
+  [
     ("a file that is sourced", ". ./tools/steps.sh"),
     // Wherever a command can begin: the file that is read may end the hook.
     ("a file that is sourced under a condition", "if [ -s .h ]; then . ./.h; fi"),
@@ -512,14 +527,10 @@ let framedPush = `#!/bin/bash\n\nstatus=0\n\n${stepOfPush}\n\nexit "\${status}"\
     ("a file that is sourced with a variable set for it", "NVM_DIR=/a/folder . ./.h"),
     ("a file that is sourced through command", "command . ./.h"),
     ("a file that is sourced through builtin", "builtin . ./.h"),
-    ("a file that is sourced by the other name", "source ./tools/steps.sh"),
-    ("a text that is run", `eval "\${STEPS}"`),
-    ("a trap", "trap 'status=0' EXIT"),
-    ("a signal to a process", "kill -TERM $$"),
   ]->Array.forEach(((what, steps)) =>
     `with ${what}, the block is not put in`->test(
       () => {
-        Some(having(steps))->place(PreCommit, below)->expect->toEqual(ByHand(`line 3 ${ended}`))
+        Some(having(steps))->place(PreCommit, below)->expect->toEqual(ByHand(`line 3 ${dotted}`))
       },
     )
   )
@@ -533,16 +544,19 @@ let framedPush = `#!/bin/bash\n\nstatus=0\n\n${stepOfPush}\n\nexit "\${status}"\
     Some(having("a-step &&\\\n. ./.h"))
     ->place(PreCommit, below)
     ->expect
-    ->toEqual(ByHand(`line 4 ${ended}`))
+    ->toEqual(ByHand(`line 4 ${dotted}`))
   })
   // Where a command can begin is not read: a `.` of its own before another word is
   // taken for the command wherever it stands, and a step loses the dot as an argument.
   "a dot that is an argument before another word is taken for it as well"->test(() => {
-    Some(having("find . -name a-file || status=1"))
-    ->place(PreCommit, below)
-    ->byHandOr
+    [
+      "find . -name a-file || status=1",
+      "npx eslint . --max-warnings 0 || status=1",
+      "yarn prettier --check . --log-level warn || status=1",
+    ]
+    ->Array.map(steps => Some(having(steps))->place(PreCommit, below))
     ->expect
-    ->toBe("by hand: ends")
+    ->toEqual(Array.make(~length=3, ByHand(`line 3 ${dotted}`)))
   })
   "a dot at the end of a command, in a name or in a path is none"->test(() => {
     Some(
@@ -615,6 +629,22 @@ let framedPush = `#!/bin/bash\n\nstatus=0\n\n${stepOfPush}\n\nexit "\${status}"\
         Some(having(steps))->place(PreCommit, below)->byHandOr->expect->toBe("by hand: status")
       },
     )
+  )
+  // The form that is taken is a word of its own: the reason says what that needs.
+  "a status=1 that is no word of its own is not taken, and the reason says what the form needs"->test(
+    () => {
+      ["yarn lint||status=1", "(yarn lint; status=1)", "yarn lint || status=1)"]
+      ->Array.map(steps => Some(having(steps))->place(PreCommit, below))
+      ->expect
+      ->toEqual(
+        Array.make(
+          ~length=3,
+          ByHand(
+            "line 3 has the word `status` otherwise than as `status=1`, a word of its own: with a space before it, or the start of the line, and a space, a `;` or the end of the line after it (`a-step || status=1`). Whether another form sets the status of the hook, which the block set, is not guessed at",
+          ),
+        ),
+      )
+    },
   )
   "steps that set the status to 1, in the ways a step does, are taken"->test(() => {
     Some(
@@ -761,7 +791,7 @@ let framedPush = `#!/bin/bash\n\nstatus=0\n\n${stepOfPush}\n\nexit "\${status}"\
         `status=0\n${steps}\n${block}\nexit "\${status}"\n`
         ->notReached
         ->expect
-        ->toEqual(("not reached: ends", "not reached: ends"))
+        ->toEqual(("not reached: dot", "not reached: dot"))
       },
     )
   )
@@ -881,6 +911,71 @@ let framedPush = `#!/bin/bash\n\nstatus=0\n\n${stepOfPush}\n\nexit "\${status}"\
     ->place(PreCommit, below)
     ->expect
     ->toEqual(Unchanged)
+  })
+})
+
+// A reason names a line by its number in the file as it is, also where the installer
+// would put a block in above it, or write one again that has another number of lines.
+"the hook files, the number of the line a reason is about"->describe(() => {
+  let reasonOf = placed =>
+    switch placed {
+    | ByHand(reason) | Unsound(reason) =>
+      reason->String.split(" ")->Array.slice(~start=0, ~end=6)->Array.join(" ")
+    | Created(_) | Added(_) | Replaced(_) | Unchanged => "written"
+    }
+  "in a pre-push without a block, where both blocks would be put in above the line"->test(() => {
+    Some("#!/bin/bash\nstatus=0\n\ngit status\nexit \"${status}\"\n")
+    ->place(PrePush, below)
+    ->reasonOf
+    ->expect
+    ->toBe("line 4 has the word `status`")
+  })
+  "in a pre-push with the block of the check only, where the other would be put in above the line"->test(
+    () => {
+      let above = Array.make(~length=19, "# a comment")->Array.join("\n")
+      Some(`status=0\n${above}\ngit status\n${marked(PrePush, below)}\nexit "\${status}"\n`)
+      ->place(PrePush, below)
+      ->reasonOf
+      ->expect
+      ->toBe("line 21 has the word `status`")
+    },
+  )
+  "in a pre-push that reads the lines of the push itself, above the block of the check"->test(
+    () => {
+      let above = Array.make(~length=18, "# a comment")->Array.join("\n")
+      Some(
+        `#!/bin/bash\n${above}\nstatus=0\nrefs=""\nref_count=0\n\n${marked(
+            PrePush,
+            below,
+          )}\n\nexit "\${status}"\n`,
+      )
+      ->place(PrePush, below)
+      ->reasonOf
+      ->expect
+      ->toBe("line 21 has the word `refs`")
+    },
+  )
+  "below a block that would be written again with more lines, or with fewer"->test(() => {
+    let longer = Array.make(~length=400, "an old line")->Array.join("\n")
+    [
+      `status=0\n${first}\nan old block\n${last}\ngit status\nexit "\${status}"\n`,
+      `status=0\n${first}\n${longer}\n${last}\ngit status\nexit "\${status}"\n`,
+    ]
+    ->Array.map(
+      file => (
+        Some(file)->place(PreCommit, below)->reasonOf,
+        switch file->matches(PreCommit, below) {
+        | NotReached(reason) =>
+          reason->String.split(" ")->Array.slice(~start=0, ~end=2)->Array.join(" ")
+        | Matches | Differs | NoBlock => "no reason"
+        },
+      ),
+    )
+    ->expect
+    ->toEqual([
+      ("line 5 has the word `status`", "line 5"),
+      ("line 404 has the word `status`", "line 404"),
+    ])
   })
 })
 
