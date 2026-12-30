@@ -226,6 +226,42 @@ let hookCommand = "bin/check-secrets-hook"
   })
 })
 
+// What the README gives a project to write into its hook file has to be what the
+// installer takes.
+"the README, the two lines that take the folder of node from a script of the project's"->describe(
+  () => {
+    let readme = `${root}/README.md`->read
+    let lines = [
+      `node_bin="$("$(git rev-parse --show-toplevel)/tools/node-bin")"`,
+      `PATH="\${node_bin:+\${node_bin}:}\${PATH}"`,
+    ]
+    "are in it"->test(() => {
+      readme
+      ->String.includes(lines->Array.map(line => `   ${line}\n`)->Array.join(""))
+      ->expect
+      ->toBe(true)
+    })
+    "stand above the block in a hook file the installer takes, and --check answers 0 for"->test(
+      () => {
+        let project: CheckSecrets_HookFiles.project = {folder: "", node: "", install: "npm install"}
+        let parses = CheckSecrets_InstallHooks.parses(~cwd=root, ~environment=None)
+        CheckSecrets_HookFiles.hooks
+        ->Array.map(
+          hook =>
+            CheckSecrets_HookFiles.whole(hook, project)
+            ->String.replace(
+              `\n${CheckSecrets_HookFiles.first}\n`,
+              `\n${lines->Array.join("\n")}\n\n${CheckSecrets_HookFiles.first}\n`,
+            )
+            ->CheckSecrets_HookFiles.matches(hook, project, ~parses),
+        )
+        ->expect
+        ->toEqual([Matches, Matches])
+      },
+    )
+  },
+)
+
 "yarn check-secrets, of a checkout"->describe(() => {
   "starts the same file as the executable"->test(() => {
     manifest

@@ -22,11 +22,12 @@ let which = reason =>
     ("of the shape", "shape"),
     ("a word that can end the hook", "ends"),
     ("here-document", "here-document"),
-    ("sets `status`", "status"),
-    ("sets `refs`", "refs"),
+    ("has the word `status`", "status"),
+    ("has the word `refs`", "refs"),
     ("ends with a backslash", "backslash"),
     ("bash does not read", "bash"),
-    ("does not read the lines git gives", "reading"),
+    ("is not the first step", "first"),
+    ("do not stand in their order", "order"),
     ("marker lines", "markers"),
   ]
   ->Array.findMap(((words, name)) => reason->String.includes(words) ? Some(name) : None)
@@ -57,11 +58,17 @@ let atTheTop = {folder: "", node: "", install: "npm install"}
 let marked = (hook, project) =>
   [first]->Array.concat(block(hook, project))->Array.concat([last])->Array.join("\n")
 
+// The block of pre-push that reads the lines of the push, with its two marker lines.
+let markedReading =
+  [firstOfReading]->Array.concat(reading)->Array.concat([lastOfReading])->Array.join("\n")
+
 // A hook file of the frame with one step of the project's own, and no block.
 let framed = "#!/bin/bash\n\nstatus=0\n\n# >>> a step >>>\na-step || status=1\n# <<< a step <<<\n\nexit \"${status}\"\n"
 
-// The same frame of a pre-push hook: it reads the lines of the push before its steps.
-let framedPush = `#!/bin/bash\n\nstatus=0\n${reads->Array.join("\n")}\n\nexit "\${status}"\n`
+// A pre-push hook of the frame with one step of the project's own, which takes the lines
+// of the push from where the block reads them to, and no block.
+let stepOfPush = `# >>> a step >>>\nprintf '%s' "\${refs}" | a-step "\${ref_count}" refs/heads/main || status=1\n# <<< a step <<<`
+let framedPush = `#!/bin/bash\n\nstatus=0\n\n${stepOfPush}\n\nexit "\${status}"\n`
 
 "the hook files, where there is no file"->describe(() => {
   "the file is made: the frame, with the block as its one step"->test(() => {
@@ -77,11 +84,56 @@ let framedPush = `#!/bin/bash\n\nstatus=0\n${reads->Array.join("\n")}\n\nexit "\
     ->expect
     ->toEqual((true, true, true))
   })
-  "the frame of pre-push reads the lines of the push once, before the block"->test(() => {
-    whole(PrePush, below)
-    ->String.includes(`\nstatus=0\n${reads->Array.join("\n")}\n\n# >>> check-secrets >>>\n`)
+  // A standard input is read once: a block of its own reads it, and is the first step.
+  "in pre-push the block that reads the lines of the push stands right below the status, above the other"->test(
+    () => {
+      whole(PrePush, below)
+      ->expect
+      ->toEqual(
+        `${whole(PrePush, below)
+          ->String.split("\nstatus=0\n")
+          ->Array.get(0)
+          ->Option.getOr("")}\nstatus=0\n\n${markedReading}\n\n${marked(
+            PrePush,
+            below,
+          )}\n\nexit "\${status}"\n`,
+      )
+    },
+  )
+  "it reads the standard input with the shell's own read, through a descriptor of its own"->test(
+    () => {
+      reading
+      ->Array.filter(line => /3<&|<&3/->RegExp.test(line))
+      ->expect
+      ->toEqual([
+        "if { exec 3<&0; } 2> /dev/null; then",
+        "      while IFS= read -r ref_line <&3 || [ -n \"${ref_line}\" ]; do",
+        "  exec 3<&-",
+      ])
+    },
+  )
+  // What `read` says of a failure is taken down where a trace would be written too.
+  "it reads the lines with the trace of the shell off"->test(() => {
+    reading
+    ->Array.get(reading->Array.findIndex(line => line == "    {") + 1)
     ->expect
-    ->toBe(true)
+    ->toEqual(Some("      { set +x; } 2> /dev/null"))
+  })
+  "it sets the status to nothing but 1, and no name but those the steps below take"->test(() => {
+    reading
+    ->Array.filterMap(
+      line =>
+        switch line->String.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)=(.*)$/) {
+        | Some([_, Some("status"), Some(value)]) => Some(`status=${value}`)
+        | Some([_, Some(name), _]) => Some(name)
+        | _ => None
+        },
+    )
+    ->Set.fromArray
+    ->Set.toArray
+    ->Array.toSorted(String.compare)
+    ->expect
+    ->toEqual(["IFS", "ref_count", "ref_said", "refs", "status=1"])
   })
   "the frame of pre-commit reads no standard input"->test(() => {
     whole(PreCommit, below)->String.includes("ref_count")->expect->toBe(false)
@@ -164,6 +216,7 @@ let framedPush = `#!/bin/bash\n\nstatus=0\n${reads->Array.join("\n")}\n\nexit "\
   "sets the status to nothing but 1"->test(() => {
     hooks
     ->Array.flatMap(hook => block(hook, below))
+    ->Array.filter(line => !(line->String.trim->String.startsWith("#")))
     ->Array.filter(line => /(^|[^_])status=/->RegExp.test(line))
     ->Array.map(String.trim)
     ->Set.fromArray
@@ -181,13 +234,18 @@ let framedPush = `#!/bin/bash\n\nstatus=0\n${reads->Array.join("\n")}\n\nexit "\
       ])
     },
   )
-  // A standard input can be read once: the block leaves it to the frame.
-  "of pre-push reads no standard input itself"->test(() => {
-    block(PrePush, below)
-    ->Array.some(line => /\bread\b -|<&0|\bcat\b/->RegExp.test(line))
-    ->expect
-    ->toBe(false)
-  })
+  // A standard input can be read once: the block leaves it to the one above it.
+  "of pre-push reads no standard input itself, and refuses when the lines were not read"->test(
+    () => {
+      let lines = block(PrePush, below)
+      (
+        lines->Array.some(line => /\bread\b -|<&0|<&3|\bcat\b/->RegExp.test(line)),
+        lines->Array.includes("if [ \"${ref_count+read}\" != 'read' ]; then"),
+      )
+      ->expect
+      ->toEqual((false, true))
+    },
+  )
   "looks for the command in the worktree's own node_modules, then in the main worktree's"->test(
     () => {
       block(PreCommit, below)
@@ -201,13 +259,14 @@ let framedPush = `#!/bin/bash\n\nstatus=0\n${reads->Array.join("\n")}\n\nexit "\
   )
   // Either would skip the steps after the block, and a here-document needs a temporary
   // file, without which a loop that reads one does not run.
-  "has no exit, no exec and no here-document"->test(() => {
+  "has no exit, no here-document, and an exec for nothing but the standard input"->test(() => {
     hooks
     ->Array.flatMap(hook => block(hook, below))
-    ->Array.filter(line => !(line->String.startsWith("#")))
-    ->Array.filter(line => /(^|[;&|]\s*)\s*(exit|exec)\b|<</->RegExp.test(line))
+    ->Array.concat(reading)
+    ->Array.filter(line => !(line->String.trim->String.startsWith("#")))
+    ->Array.filter(line => /\b(exit|exec)\b|<</->RegExp.test(line))
     ->expect
-    ->toEqual([])
+    ->toEqual(["if { exec 3<&0; } 2> /dev/null; then", "  exec 3<&-"])
   })
   "has no marker line in it"->test(() => {
     hooks
@@ -218,17 +277,23 @@ let framedPush = `#!/bin/bash\n\nstatus=0\n${reads->Array.join("\n")}\n\nexit "\
   })
   "names its variables after the package, so that no other step has them"->test(() => {
     hooks
-    ->Array.flatMap(hook => block(hook, below))
-    ->Array.filterMap(
-      line =>
-        switch line->String.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)=/) {
-        | Some([_, Some(name)]) => Some(name)
-        | _ => None
-        },
+    ->Array.map(
+      hook =>
+        block(hook, below)
+        ->Array.filterMap(
+          line =>
+            switch line->String.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)=/) {
+            | Some([_, Some(name)]) => Some(name)
+            | _ => None
+            },
+        )
+        ->Array.filter(name => !(name->String.startsWith("check_secrets_")) && name != "status")
+        ->Set.fromArray
+        ->Set.toArray
+        ->Array.toSorted(String.compare),
     )
-    ->Array.filter(name => !(name->String.startsWith("check_secrets_")) && name != "status")
     ->expect
-    ->toEqual([])
+    ->toEqual([[], []])
   })
 })
 
@@ -309,14 +374,17 @@ let framedPush = `#!/bin/bash\n\nstatus=0\n${reads->Array.join("\n")}\n\nexit "\
       ))
     },
   )
-  "of pre-push gets the block when it reads the lines of the push as the block needs them"->test(
+  // In pre-push a block of its own reads the lines of the push, which can be read once:
+  // it is put in as the first step, and the block of the check after the steps the file
+  // has, as in pre-commit.
+  "of pre-push gets the block that reads the lines right below the status, and the other before the last line"->test(
     () => {
       Some(framedPush)
       ->place(PrePush, below)
       ->expect
       ->toEqual(
         Added(
-          `#!/bin/bash\n\nstatus=0\n${reads->Array.join("\n")}\n\n${marked(
+          `#!/bin/bash\n\nstatus=0\n\n${markedReading}\n\n${stepOfPush}\n\n${marked(
               PrePush,
               below,
             )}\n\nexit "\${status}"\n`,
@@ -324,6 +392,22 @@ let framedPush = `#!/bin/bash\n\nstatus=0\n${reads->Array.join("\n")}\n\nexit "\
       )
     },
   )
+  "of pre-push with nothing but the status and the exit gets the two between them"->test(() => {
+    Some("status=0\nexit \"${status}\"\n")
+    ->place(PrePush, below)
+    ->expect
+    ->toEqual(
+      Added(`status=0\n\n${markedReading}\n\n${marked(PrePush, below)}\n\nexit "\${status}"\n`),
+    )
+  })
+  "of pre-push that has the block that reads the lines already gets the other one"->test(() => {
+    Some(`status=0\n\n${markedReading}\n\nexit "\${status}"\n`)
+    ->place(PrePush, below)
+    ->expect
+    ->toEqual(
+      Added(`status=0\n\n${markedReading}\n\n${marked(PrePush, below)}\n\nexit "\${status}"\n`),
+    )
+  })
   "with the block put into it has the block of this version, and a second run changes nothing"->test(
     () => {
       switch Some(framedPush)->place(PrePush, below) {
@@ -368,28 +452,14 @@ let framedPush = `#!/bin/bash\n\nstatus=0\n${reads->Array.join("\n")}\n\nexit "\
       },
     )
   )
-  "a pre-push file of the frame that does not read the lines of the push is not written"->test(
-    () => {
-      Some(framed)
-      ->place(PrePush, below)
-      ->expect
-      ->toEqual(
-        ByHand(
-          "it does not read the lines git gives for the refs of the push as the block needs them: once, right below `status=0` and above the block, into `refs` and `ref_count`, with the lines this version writes for it",
-        ),
-      )
-    },
-  )
-  "nor is one that reads them otherwise, after its steps, or after a step"->test(() => {
+  "a pre-push file of the frame whose steps set the lines of the push is not written"->test(() => {
     [
-      framedPush->String.replace("exec 3<&0;", "exec 3< /dev/null;"),
-      `status=0\n\nexit "\${status}"\n${reads->Array.join("\n")}\n`,
-      `${reads->Array.join("\n")}\nstatus=0\n\nexit "\${status}"\n`,
-      framedPush->String.replace("status=0\n", "status=0\na-step || status=1\n"),
+      framedPush->String.replace("# >>> a step >>>\n", "# >>> a step >>>\nref_count=0\n"),
+      framedPush->String.replace("# >>> a step >>>\n", "# >>> a step >>>\nrefs=\"\"\n"),
     ]
-    ->Array.map(file => Some(file)->place(PrePush, below)->byHand)
+    ->Array.map(file => Some(file)->place(PrePush, below)->byHandOr)
     ->expect
-    ->toEqual(["by hand", "by hand", "by hand", "by hand"])
+    ->toEqual(["by hand: refs", "by hand: refs"])
   })
   [
     ("the first marker line and not the last", `status=0\n${first}\nexit "\${status}"\n`),
@@ -419,7 +489,7 @@ let framedPush = `#!/bin/bash\n\nstatus=0\n${reads->Array.join("\n")}\n\nexit "\
 // over, before it comes to its last line: a block put before that line might never be
 // reached. Whether it would be is not guessed at.
 "the hook files, a file of the frame in which the last line may not be reached"->describe(() => {
-  let ended = "has a word that can end the hook, or hand it over, before its last line (exit, exec, return, eval, source, trap, kill): whether the block is reached, and the hook exits with its status, is not guessed at"
+  let ended = "has a word that can end the hook, or hand it over, before its last line (exit, exec, return, eval, source or a `.` of its own, trap, kill): whether the block is reached, and the hook exits with its status, is not guessed at"
   // A file of the frame with these lines as its steps.
   let having = steps => `#!/bin/bash\nstatus=0\n${steps}\nexit "\${status}"\n`
   [
@@ -429,6 +499,19 @@ let framedPush = `#!/bin/bash\n\nstatus=0\n${reads->Array.join("\n")}\n\nexit "\
     ("an exec under a condition", "if command -v a-tool > /dev/null; then exec a-tool; fi"),
     ("a function that returns", "a_step() { a-tool || return 1; }\na_step || status=1"),
     ("a file that is sourced", ". ./tools/steps.sh"),
+    // Wherever a command can begin: the file that is read may end the hook.
+    ("a file that is sourced under a condition", "if [ -s .h ]; then . ./.h; fi"),
+    ("a file that is sourced otherwise", "if [ ! -s .h ]; then :; else . ./.h; fi"),
+    ("a file that is sourced in a loop", "for one in a b; do . \"./${one}\"; done"),
+    ("a file that is sourced as the condition of a loop", "while . ./.h; do :; done"),
+    ("a file that is sourced after a not", "! . ./.h"),
+    ("a file that is sourced after a time", "time . ./.h"),
+    ("a file that is sourced after another command", "a-step && . ./.h"),
+    ("a file that is sourced in a group", "{ . ./.h; }"),
+    ("a file that is sourced in a group that is closed first", "{ :; } ; { :;}; . ./.h"),
+    ("a file that is sourced with a variable set for it", "NVM_DIR=/a/folder . ./.h"),
+    ("a file that is sourced through command", "command . ./.h"),
+    ("a file that is sourced through builtin", "builtin . ./.h"),
     ("a file that is sourced by the other name", "source ./tools/steps.sh"),
     ("a text that is run", `eval "\${STEPS}"`),
     ("a trap", "trap 'status=0' EXIT"),
@@ -446,18 +529,73 @@ let framedPush = `#!/bin/bash\n\nstatus=0\n${reads->Array.join("\n")}\n\nexit "\
     ->expect
     ->toEqual(ByHand(`line 6 ${ended}`))
   })
+  "with a file that is sourced on the next line of a command, it is not put in"->test(() => {
+    Some(having("a-step &&\\\n. ./.h"))
+    ->place(PreCommit, below)
+    ->expect
+    ->toEqual(ByHand(`line 4 ${ended}`))
+  })
+  // Where a command can begin is not read: a `.` of its own before another word is
+  // taken for the command wherever it stands, and a step loses the dot as an argument.
+  "a dot that is an argument before another word is taken for it as well"->test(() => {
+    Some(having("find . -name a-file || status=1"))
+    ->place(PreCommit, below)
+    ->byHandOr
+    ->expect
+    ->toBe("by hand: ends")
+  })
+  "a dot at the end of a command, in a name or in a path is none"->test(() => {
+    Some(
+      having(
+        "a-step . || status=1\na-step ./a.file ../b . ; a-step a/. b... || status=1\ngit add .",
+      ),
+    )
+    ->place(PreCommit, below)
+    ->byHandOr
+    ->expect
+    ->toBe("written")
+  })
+  // The shell joins a line to the one above that ends with a backslash: such a line is
+  // no comment, whatever it begins with.
+  "a line that begins like a comment and is joined to the line above is read as a command"->test(
+    () => {
+      Some(having("echo a\\\n#b; exit 0"))
+      ->place(PreCommit, below)
+      ->expect
+      ->toEqual(ByHand(`line 4 ${ended}`))
+    },
+  )
   "with a here-document, which could take the block for its text, it is not put in"->test(() => {
     Some(having("cat << EOF\ntext"))
     ->place(PreCommit, below)
     ->expect
     ->toEqual(ByHand("line 3 has a here-document, which can take the lines below it for its text"))
   })
+  // What sets a variable has many forms, and a list of them has gaps: the word itself
+  // is not taken, but as `status=1`.
   [
     ("back to 0", "a-step || status=0"),
     ("to what a command ended with", "a-step\nstatus=$?"),
     ("by a count", "a-step || status+=1"),
+    ("to 1 and something more", "a-step || status=10"),
     ("by reading it", "read -r status < a-file"),
+    ("by reading it as the second name", "read -r one status < a-file"),
     ("by taking it away", "unset status"),
+    ("as the name of a loop", "for status in 0; do :; done"),
+    ("as the name of a choice", "select status in a b; do :; done"),
+    ("by printf", "printf -v status '%s' 0"),
+    ("by mapfile", "mapfile -t status < a-file"),
+    ("by readarray", "readarray -t status < a-file"),
+    ("by getopts", "getopts ab status"),
+    ("in a function of its own", "a_step() { local status=0; }"),
+    ("by typeset", "typeset status=0"),
+    ("by export", "export status=0"),
+    ("by declare", "declare -i status"),
+    ("by counting down", "((status--))"),
+    ("by counting down in an expansion", ": $((status-=1))"),
+    ("by multiplying", ": $((status*=0))"),
+    ("by let", "let status=0"),
+    ("in an assignment of the shell's arithmetic", "(( status = 0 ))"),
   ]->Array.forEach(((how, steps)) =>
     `with a step that sets the status ${how}, it is not put in`->test(
       () => {
@@ -465,6 +603,30 @@ let framedPush = `#!/bin/bash\n\nstatus=0\n${reads->Array.join("\n")}\n\nexit "\
       },
     )
   )
+  // What a step loses by it: the word in any other use.
+  [
+    ("that reads the status", `[ "\${status}" -eq 0 ] && a-step`),
+    ("that asks git for its status", "git status --porcelain > /dev/null || status=1"),
+    ("that has the word as an argument", "a-step status || status=1"),
+    ("that runs a file with the word in its name", "tools/status-of || status=1"),
+  ]->Array.forEach(((which, steps)) =>
+    `with a step ${which}, it is not put in either`->test(
+      () => {
+        Some(having(steps))->place(PreCommit, below)->byHandOr->expect->toBe("by hand: status")
+      },
+    )
+  )
+  "steps that set the status to 1, in the ways a step does, are taken"->test(() => {
+    Some(
+      having(
+        "a-step || status=1\nif ! a-step; then status=1; fi\na-step || { echo refused >&2; status=1; }\na-step --statuses \"${the_status}\" || status=1",
+      ),
+    )
+    ->place(PreCommit, below)
+    ->byHandOr
+    ->expect
+    ->toBe("written")
+  })
   "with a last step that goes on into the next line, it is not put in"->test(() => {
     [having("a-step --with \\"), having("a-step ||"), having("a-step |"), having("if a-step; then")]
     ->Array.map(file => Some(file)->place(PreCommit, below)->byHandOr)
@@ -580,33 +742,131 @@ let framedPush = `#!/bin/bash\n\nstatus=0\n${reads->Array.join("\n")}\n\nexit "\
     ->expect
     ->toBe("not reached: bash")
   })
-  // The block of pre-push depends on the lines of the frame that read the refs.
-  let push = whole(PrePush, below)
+  "a last step that goes on into the last line: the hook would not exit with its status"->test(
+    () => {
+      let file = `status=0\n${block}\necho linted \\\nexit "\${status}"\n`
+      file
+      ->notReached
+      ->expect
+      ->toEqual(("not reached: backslash", "not reached: backslash"))
+    },
+  )
   [
-    ("the lines are read from elsewhere", push->String.replace("exec 3<&0;", "exec 3< /dev/null;")),
-    (
-      "the lines that read them stand below the block",
-      `status=0\n\n${marked(PrePush, below)}\n${reads->Array.join("\n")}\n\nexit "\${status}"\n`,
-    ),
-    (
-      "a step stands between the status and the reading, where it could read the lines itself",
-      push->String.replace("status=0\n", "status=0\ncat > /dev/null\n"),
-    ),
-    ("one of the lines is gone", push->String.replace("  exec 3<&-\n", "")),
-  ]->Array.forEach(((what, file)) =>
-    `in pre-push, ${what}: neither unchanged nor the block of this version`->test(
+    "if [ -s .h ]; then . ./.h; fi",
+    "for one in a b; do . \"./${one}\"; done",
+    "! . ./.h",
+  ]->Array.forEach(steps =>
+    `a file that is sourced above the block (${steps}): neither`->test(
       () => {
-        (Some(file)->place(PrePush, below)->byHandOr, file->matches(PrePush, below)->matchedOr)
+        `status=0\n${steps}\n${block}\nexit "\${status}"\n`
+        ->notReached
         ->expect
-        ->toEqual(("not reached: reading", "not reached: reading"))
+        ->toEqual(("not reached: ends", "not reached: ends"))
       },
     )
   )
-  "in pre-push, a step that sets the number of the lines: neither"->test(() => {
-    let file = push->String.replace(`\n${first}\n`, `\nref_count=0\n${first}\n`)
-    (Some(file)->place(PrePush, below)->byHandOr, file->matches(PrePush, below)->matchedOr)
+  [
+    "for status in 0; do :; done",
+    "printf -v status '%s' 0",
+    "mapfile -t status < a-file",
+    "((status--))",
+    ": $((status-=1))",
+    ": $((status*=0))",
+  ]->Array.forEach(steps =>
+    `a step below the block that sets the status (${steps}): neither`->test(
+      () => {
+        `status=0\n${block}\n${steps}\nexit "\${status}"\n`
+        ->notReached
+        ->expect
+        ->toEqual(("not reached: status", "not reached: status"))
+      },
+    )
+  )
+  // The block of pre-push reads the lines of the push, and is the first step for that.
+  let push = whole(PrePush, below)
+  let pushed = file => (
+    Some(file)->place(PrePush, below)->byHandOr,
+    file->matches(PrePush, below)->matchedOr,
+  )
+  "in pre-push, a step above the block, where it could read the lines itself: neither"->test(() => {
+    push
+    ->String.replace("status=0\n", "status=0\ncat > /dev/null\n")
+    ->pushed
     ->expect
-    ->toEqual(("not reached: refs", "not reached: refs"))
+    ->toEqual(("not reached: first", "not reached: first"))
+  })
+  [
+    "ref_count=0",
+    "refs=\"\"",
+    "for ref_count in 0; do :; done",
+    "((ref_count--))",
+    "mapfile -t refs < a-file",
+    "read -r refs",
+    ": \"${refs:=}\"",
+    ": $((refs/=2))",
+  ]->Array.forEach(steps =>
+    `in pre-push, a step below the block that sets the lines or their number (${steps}): neither`->test(
+      () => {
+        push
+        ->String.replace(`\n${last}\n`, `\n${last}\n${steps}\n`)
+        ->pushed
+        ->expect
+        ->toEqual(("not reached: refs", "not reached: refs"))
+      },
+    )
+  )
+  "in pre-push, a step below the block that reads the lines and their number is taken"->test(() => {
+    push
+    ->String.replace(
+      `\n${last}\n`,
+      `\n${last}\n\n${stepOfPush}\na-step "$refs" "$ref_count" .git/refs/heads || status=1\n`,
+    )
+    ->pushed
+    ->expect
+    ->toEqual(("written", "matches"))
+  })
+  "in pre-push, lines of the project's between the two blocks, as those that put node on the PATH, are taken"->test(
+    () => {
+      push
+      ->String.replace(
+        `\n${first}\n`,
+        `\nnode_bin="$("$(git rev-parse --show-toplevel)/tools/node-bin")"\nPATH="\${node_bin:+\${node_bin}:}\${PATH}"\n\n${stepOfPush}\n\n${first}\n`,
+      )
+      ->pushed
+      ->expect
+      ->toEqual(("written", "matches"))
+    },
+  )
+  "in pre-push, the block of the check above the one that reads the lines: neither"->test(() => {
+    `status=0\n\n${marked(PrePush, below)}\n\n${markedReading}\n\nexit "\${status}"\n`
+    ->pushed
+    ->expect
+    ->toEqual(("not reached: order", "not reached: order"))
+  })
+  "in pre-push, the block of the check without the one that reads the lines gets that one, at the top"->test(
+    () => {
+      Some(`status=0\n\n${stepOfPush}\n\n${marked(PrePush, below)}\n\nexit "\${status}"\n`)
+      ->place(PrePush, below)
+      ->expect
+      ->toEqual(
+        Replaced(
+          `status=0\n\n${markedReading}\n\n${stepOfPush}\n\n${marked(
+              PrePush,
+              below,
+            )}\n\nexit "\${status}"\n`,
+        ),
+      )
+    },
+  )
+  // The lines that read the push are the block's: one that was changed is written again.
+  "in pre-push, lines of the reading that were changed are the block's to write again"->test(() => {
+    [
+      push->String.replace("exec 3<&0;", "exec 3< /dev/null;"),
+      push->String.replace("      { set +x; } 2> /dev/null\n", ""),
+    ]
+    ->Array.map(file => (Some(file)->place(PrePush, below), file->matches(PrePush, below)))
+    ->expect
+    ->toEqual([(Replaced(push), Differs), (Replaced(push), Differs)])
   })
   "the files the installer makes are such that the hook reaches the block"->test(() => {
     hooks

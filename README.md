@@ -249,7 +249,7 @@ The hooks need what the check needs, Node 22 or later and git, and bash, 3.2 or 
 ### What the two hooks do
 
 - **pre-commit** runs `check-secrets-hook --staged`, which asks the check about the staged changes, as `check-secrets` without an argument does. A step of the hook that writes the index, a formatter, stands before it: what is checked is the index as the commit takes it.
-- **pre-push** runs `check-secrets-hook --pushed <remote> <url> <lines>`, which asks the check about the commits the push would publish: their changes and their messages, as `check-secrets --commits` does. The remote's name and URL are the two arguments git gives the hook; the lines git gives it on the standard input, one for each ref of the push, go to the command's standard input, and `<lines>` says how many they are, so that lines which did not arrive are told from a push without any. It reads the commits however they were made, so it reads what git runs no pre-commit hook for: the commits of a rebase, a cherry-pick, a revert, a merge, a commit made with `--no-verify`.
+- **pre-push** runs `check-secrets-hook --pushed <remote> <url> <lines>`, which asks the check about the commits the push would publish: their changes and their messages, as `check-secrets --commits` does. The remote's name and URL are the two arguments git gives the hook; the lines git gives it on the standard input, one for each ref of the push, go to the command's standard input, and `<lines>` says how many they are, so that lines which did not arrive are told from a push without any. It reads the commits however they were made, so it reads what git runs no pre-commit hook for: the commits of a rebase, a cherry-pick, a revert, a merge, a commit made with `--no-verify`. A block of the hook file's own reads git's lines first, with the shell's own `read`. A standard input that is not there, or that gives an error when it is read, is not "no refs", and the push is refused: `read` ends with the same status then as at the end of the lines, so the block takes down what `read` says, and shows it. The trace of the shell (`set -x`) is off for that moment, since it is written to the same place.
 
 Before the mode the command takes what the project knows, which changes the words of its messages and nothing else: `--in <folder>`, the folder of the project's package.json below the top of the repository; `--node-hint <command>`, what a person runs there to have the project's node on the PATH (`nvm use`); `--install-hint <command>`, what a person runs there to install the packages (`yarn install`). One more option is the hook file's own: `--no-as <status>`, a number from 3 to 125, is the status the command ends with for a "no", in the place of 0. 0 is what a file that did nothing ends with too: an empty file in the place of the command, a copy of it that was cut off (an install that stopped halfway). A hook file that took 0 for a "no" would let a commit through on that. The block the installer writes asks for a status of its own, 21, and takes nothing else for a "no": any other status refuses, and 0 as well.
 
@@ -322,21 +322,48 @@ The command is looked for by the hook file, since a hook has to find the package
 `check-secrets install-hooks` is run in the folder of the project's package.json, the one whose `node_modules` has the package.
 
 1. **It finds the folder of the hooks** from `core.hooksPath`. When that is not set, it stops and says so: git's own folder, `.git/hooks`, is not committed, and a hook there would protect one clone only. It stops as well when the setting names a folder that is not among the repository's files, or one git ignores there (the folder a tool that manages hooks makes for itself): its files could not be committed either. A path is taken for the folder it leads to, whatever links are on the way. `--hooks-dir <folder>` names the folder, from where the command is run, whatever the setting says, and is taken as it is named. The top of the repository is found as the check finds it, also when the command is run by a git hook, in a linked worktree, from a folder below the top.
-2. **It writes its block into `pre-commit` and `pre-push`**, between two marker lines, `# >>> check-secrets >>>` and `# <<< check-secrets <<<`:
-   - *no file:* it makes the file, the frame with the block. The frame sets `status=0` at its top and ends with `exit "${status}"`; each step is a block between two marker lines, and a step that refuses sets `status=1`, so that one attempt shows every refusal. The frame of `pre-push` reads the lines git gives for the refs of the push, once, into `refs` and `ref_count`: a standard input can be read once, and every step that needs the lines gets them from there. A standard input that is not there, or that gives an error when it is read (`read` ends with the same status then as at the end of the lines, so the frame takes down what `read` says), is not "no refs": the push is refused;
-   - *the block is there, in a file of the frame:* it writes again what is between the two marker lines, and touches nothing else, no other step's block;
-   - *the frame is there without the block:* it puts the block before the frame's last line, after the steps the file has;
+2. **It writes its block into `pre-commit` and `pre-push`**, between two marker lines, `# >>> check-secrets >>>` and `# <<< check-secrets <<<`. In `pre-push` it has a second block, between `# >>> check-secrets, the lines of the push >>>` and `# <<< check-secrets, the lines of the push <<<`: the first step of the hook, which reads the lines git gives for the refs of the push, once, into `refs` and `ref_count`. A standard input can be read once, so no step stands above that block, and every step below it that needs the lines takes them from there.
+   - *no file:* it makes the file, the frame with the block. The frame sets `status=0` at its top and ends with `exit "${status}"`; each step is a block between two marker lines, and a step that refuses sets `status=1`, so that one attempt shows every refusal;
+   - *a block is there, in a file of the frame:* it writes again what is between the two marker lines, and touches nothing else, no other step's block. That holds for both blocks of `pre-push`: a later version that reads the lines of the push otherwise writes those lines again, and no project changes them by hand;
+   - *the frame is there without a block:* it puts the block in. The one of the check before the frame's last line, after the steps the file has: in `pre-commit` a step that writes the index, a formatter, is checked with it. The one of `pre-push` that reads the lines right below `status=0`, before the steps the file has;
    - *a file of another shape* is left as it is: where the block goes in it, or whether the block that is in it is reached, is not guessed at. The block is printed, with where to paste it, and the reason is said, with the number of the line it is about.
 
    **What a file of the frame is**, with the block or without it, is read from its text, and where the text cannot tell, the file is of another shape:
    - one line `status=0`, with nothing above it but comments and empty lines, and above the block;
    - the last line that is not empty is `exit "${status}"` (or the same without the quotes or the braces), below the block;
-   - in `pre-push`, the lines that read the refs of the push, as the frame of this version has them, right below `status=0` and above the block: the block reads no standard input itself, and refuses a push whose lines were not read;
-   - outside the block and those lines, no line that is not a comment has a word that can end the hook or hand it over before its last line (`exit`, `exec`, `return`, `eval`, `source` or `.`, `trap`, `kill`), a here-document (which can take the lines below it for its text), anything that sets `status` but `status=1`, or, in `pre-push`, anything that sets `refs` or `ref_count`. The words are looked for wherever they stand in such a line, in a string as well: what they do there is not read. A name that only has one of them in it (`tools/exec-step`) is none;
-   - the line above the block does not end with a backslash;
-   - bash reads what stands above the block as whole commands, and what stands above the last line as well (`bash -n`, which runs nothing): neither is inside something that is opened above it and closed below, an `if`, a function, a quote.
+   - in `pre-push`, the block that reads the lines of the push, with nothing but comments and empty lines between `status=0` and it, and above the block of the check;
+   - outside the blocks, no line that is not a comment has
+     - a word that can end the hook or hand it over before its last line: `exit`, `exec`, `return`, `eval`, `source`, `trap`, `kill`, or a `.` that stands as a word of its own before another word;
+     - a here-document, which can take the lines below it for its text;
+     - the word `status`, but as `status=1`, a word of its own;
+     - in `pre-push`, the word `ref_count` but as `${ref_count}` or `$ref_count`, or the word `refs` but as `${refs}`, `${refs-}`, `$refs`, or before a `/` and a name (`refs/heads/main`);
+   - neither the line above a block nor the line above the last line ends with a backslash, which would join the next line to it. A line that follows a line ending with a backslash is no comment, whatever it begins with;
+   - bash reads what stands above each block as whole commands, and what stands above the last line as well (`bash -n`, which runs nothing): none of them is inside something that is opened above it and closed below, an `if`, a function, a quote.
 
-   So a step of the project's may be any commands that keep to this, conditions and loops among them, above the block or below it. What the text does not show is not seen: a command of the project's that ends the hook by other means.
+   The words are looked for wherever they stand in a line, in a string as well, and not where a command can begin: where that is, only a reader of the shell's whole grammar knows, and a list of such places has gaps. So some lines that do no harm are not taken either: a `.` that is an argument before another word (`find . -name a-file`), and `status` in any other use than `status=1` (`git status`, `"${status}"`, a file named `tools/status-of`). A name that only has one of the other words in it (`tools/exec-step`) is taken.
+
+
+   So a step of the project's may be any commands that keep to this, conditions and loops among them, above the block of the check or below it (in `pre-push`: below the block that reads the lines). What a step needs beyond this it has in a script of its own, which the step runs: there nothing of the above holds.
+
+   **A hook file that sources a file gets no block, and no 0 from `--check`**, with the block pasted into it by hand or not: the file that is read can end the hook (`exit 0` in it, and no commit is checked), and what is in it is not the installer's to read. Loading nvm in a hook is the usual case. What the file was for, a script of the project's does: sourced there, the file ends that script at most. A step that needs node runs such a script (`"${top}/tools/lint-step" || status=1`, the script sourcing what it needs before it runs the linter). And where the hook file itself needs what the sourced file gives, as the block needs `node` on the `PATH`, the script prints it and the hook file takes it, in two lines above the block of the check (in `pre-push`: between the two blocks):
+
+   ```sh
+   node_bin="$("$(git rev-parse --show-toplevel)/tools/node-bin")"
+   PATH="${node_bin:+${node_bin}:}${PATH}"
+   ```
+
+   with `tools/node-bin`, a file of the project's that can be run:
+
+   ```sh
+   #!/usr/bin/env bash
+   # The folder of the project's node, for the hooks: nvm is loaded here, in a
+   # process of its own, and not in the hook file.
+   . "${NVM_DIR:-${HOME}/.nvm}/nvm.sh" > /dev/null 2>&1 && nvm use > /dev/null 2>&1 && dirname "$(command -v node)"
+   ```
+
+   With nothing printed the `PATH` stays as it was, and the block refuses for want of node, with what to run.
+
+   **The conditions guard against mistakes, not against intent.** They read the text of the file, and not what the shell makes of it. What is written so as not to be read, or is no word of the list, is not seen: a word with a part of it quoted or escaped (`e\xit 0`, `"." a-file`); code in the lines of a quote that begin with a `#`, which are taken for comments; a `set -n`, after which the shell runs nothing; a first line that names something else than a shell to run the file, which is taken for a comment like any `#!` line; a command of the project's that ends the hook by other means. Whoever writes one of these into a hook file has decided that the hook does not check, as with `--no-verify`.
 3. **It fills in the project's values:** the folder it was run in, from the top of the repository; what a person runs for the project's node, `nvm use` where an `.nvmrc` is; what a person runs for its packages, by the lock file that is there (`yarn install`, `pnpm install`, `npm install`, `bun install`; `npm install` where there is none). Each is looked for in the folder it was run in and in those above it, up to the top. They are the words of the hook's messages, and decide nothing.
 4. **It prints one line for each file:** `created`, `updated`, `unchanged`, or `to be pasted by hand`; of a file that has the block where the hook may not reach it, that this is so, and why. A file that git could not run is made executable. It exits with 0 when both files have the block where it does its work, with 1 when one has not, and with 2 when it could do nothing, with the reason.
 5. **What it does not write, it does not change.** A hook file is handled as its bytes: a line of the project's that is no UTF-8 comes out as it went in. The new file is written beside the old one and then takes its name, with its mode: a write that stops halfway (a full disk, a limit) leaves the hook that was there, whole.
@@ -364,8 +391,9 @@ As the installer makes them where there is none, here for a project that has its
 # hook's last line exits with the status.
 #
 # Adding a step: a new block before the last line, with nothing shared with
-# the other blocks except `status`. No `exec` and no `exit` inside a block:
-# either would skip the steps after it.
+# the other blocks except `status`, which a step sets to 1 and to nothing
+# else. No `exec` and no `exit` inside a block: either would skip the steps
+# after it.
 
 status=0
 
@@ -452,32 +480,43 @@ exit "${status}"
 #
 # git gives the hook the remote's name and URL as arguments, and one line
 # for each ref of the push on the standard input: <local ref> <local name>
-# <remote ref> <remote name>. The lines are read once, into `refs`, with
-# their number in `ref_count`, and a step that needs them gets them on its
-# own standard input. They are read with the shell's own `read`: no command
-# and no temporary file whose failure would look like a push without refs.
-# A standard input that is not there, or that cannot be read, is not "no
-# refs": the push is refused.
+# <remote ref> <remote name>. The first step reads the lines, once, into
+# `refs`, with their number in `ref_count`, and a step that needs them gets
+# them from there. No step stands above that one.
 #
 # Adding a step: a new block before the last line, with nothing shared with
-# the other blocks except `status`, `refs` and `ref_count`. No `exec` and no
-# `exit` inside a block: either would skip the steps after it.
+# the other blocks except `status`, which a step sets to 1 and to nothing
+# else, and `refs` and `ref_count`, which a step reads and does not set. No
+# `exec` and no `exit` inside a block: either would skip the steps after it.
 
 status=0
+
+# >>> check-secrets, the lines of the push >>>
+# Written by `check-secrets install-hooks` (@greenfinity/check-secrets), and
+# written again by its next run: change nothing between the two marker lines
+# by hand.
+#
+# Reads the lines git gives for the refs of the push, once, into `refs`, with
+# their number in `ref_count`, for the steps below: a step takes them from
+# there (`printf '%s' "${refs}" | a-step`) and sets neither. It is the first
+# step of the hook, since a standard input can be read once.
+#
+# `read` ends with 1 at the end of the lines and with 1 when it could not
+# read, so what it says of a failure is the one sign of it. The lines are
+# read where that can be taken down, with the trace of the shell off (it is
+# written to the same place), and three things come back, a NUL after each:
+# what was said, the lines, their number.
 refs=""
 ref_count=""
 ref_said=""
 if { exec 3<&0; } 2> /dev/null; then
-  # `read` ends with 1 at the end of the lines and with 1 when it could not
-  # read, so what it says of a failure is the one sign of it. The lines are
-  # read where that can be taken down, and three things come back, a NUL
-  # after each: what was said, the lines, their number.
   {
     IFS= read -r -d '' ref_said
     IFS= read -r -d '' refs
     IFS= read -r -d '' ref_count
   } < <(
     {
+      { set +x; } 2> /dev/null
       ref_count=0
       while IFS= read -r ref_line <&3 || [ -n "${ref_line}" ]; do
         [ -n "${ref_line}" ] || continue
@@ -491,21 +530,26 @@ if { exec 3<&0; } 2> /dev/null; then
   exec 3<&-
   if [ -n "${ref_said}" ]; then
     printf '%s' "${ref_said}" >&2
-    ref_count=""
+    echo "pre-push: the lines git gives for the refs of the push could not be read: the push is refused. What was written while they were read is above. It is what \`read\` says of a standard input that cannot be read; a warning of the shell written at that moment is taken for the same." >&2
+    status=1
+    refs=""
+    ref_count=0
+  else
+    case "${ref_count}" in
+      '' | *[!0-9]*)
+        echo "pre-push: the lines git gives for the refs of the push could not be read: the push is refused. Nothing came back of the reading (the shell could not make the process substitution it is done in)." >&2
+        status=1
+        refs=""
+        ref_count=0
+        ;;
+    esac
   fi
-  case "${ref_count}" in
-    '' | *[!0-9]*)
-      echo "pre-push: the lines git gives for the refs of the push could not be read (the standard input gave an error, or nothing came back of the reading): the push is refused" >&2
-      status=1
-      refs=""
-      ref_count=0
-      ;;
-  esac
 else
   echo "pre-push: the lines git gives for the refs of the push could not be read (no standard input): the push is refused" >&2
   status=1
   ref_count=0
 fi
+# <<< check-secrets, the lines of the push <<<
 
 # >>> check-secrets >>>
 # Written by `check-secrets install-hooks` (@greenfinity/check-secrets), and
@@ -524,11 +568,10 @@ fi
 # a new branch, a force push, a tag and a deleted ref, and what else is not
 # seen, is in the README of the package, "Hooks".
 #
-# The lines git gives for the refs of the push are the frame's: it reads
-# them once, before the steps, into `refs`, with their number in
-# `ref_count`. This step reads no standard input itself, which a step
-# before it may have read to its end, and refuses a push whose lines were
-# not read that way.
+# The lines git gives for the refs of the push are read once, by the block
+# at the top of the hook, into `refs`, with their number in `ref_count`.
+# This step reads no standard input itself, and refuses a push whose lines
+# were not read that way.
 #
 # The project's values: the folder of its package.json below the top of the
 # repository (empty: the top itself), and what a person runs there for the
@@ -562,7 +605,7 @@ check_secrets_first="${check_secrets_node:+${check_secrets_node} && }"
 check_secrets_named="${check_secrets_node:+\`${check_secrets_node}\`, }"
 check_secrets_reason=''
 if [ "${ref_count+read}" != 'read' ]; then
-  echo "check-secrets-hook: the push is refused: the lines git gives for the refs of the push were not read before this step. The hook reads them once, into \`refs\` and \`ref_count\`, before its steps (the README of @greenfinity/check-secrets, \"Hooks\")." >&2
+  echo "check-secrets-hook: the push is refused: the lines git gives for the refs of the push were not read before this step. The block that reads them, into \`refs\` and \`ref_count\`, is not above it: \`check-secrets install-hooks\` puts it there (the README of @greenfinity/check-secrets, \"Hooks\")." >&2
   status=1
 elif [ -n "${check_secrets_hook}" ]; then
   # A "no" is the status asked for with --no-as, which only the command, run

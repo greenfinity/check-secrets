@@ -275,13 +275,13 @@ let reason = ((outcome: CheckSecrets_InstallHooks.outcome, _)) =>
   })
   "what is to be pasted is printed: a whole file of the frame, with the block"->test(() => {
     let repository = emptyRepository()
-    repository->write(".githooks/pre-push", "#!/bin/sh\nstatus=0\n\nexit \"${status}\"\n")
+    repository->write(".githooks/pre-push", "#!/bin/sh\nexec a-tool run pre-push\n")
     let (_, lines) = repository->installHooks([])
     lines
     ->Array.get(1)
     ->Option.getOr("")
     ->String.endsWith(
-      `, after the lines that read the refs of the push. A file of the shape the block is put into, with the block:\n\n${CheckSecrets_HookFiles.whole(
+      `, below the block that reads the lines git gives for the refs of the push; that one is the first step of the hook, right below \`status=0\`, since a standard input can be read once. A file of the shape the block is put into, with the block:\n\n${CheckSecrets_HookFiles.whole(
           PrePush,
           plain,
         )}`,
@@ -289,6 +289,77 @@ let reason = ((outcome: CheckSecrets_InstallHooks.outcome, _)) =>
     ->expect
     ->toBe(true)
   })
+  // The block of pre-push reads the lines of the push, once: it goes above the steps
+  // the file has, and those lines are the installer's to keep as this version has them.
+  "a pre-push file of the frame gets the block that reads the lines as its first step, and the other as its last"->test(
+    () => {
+      let repository = emptyRepository()
+      repository->write(
+        ".githooks/pre-push",
+        "#!/bin/bash\nstatus=0\n\n# >>> a step >>>\ntrue || status=1\n# <<< a step <<<\n\nexit \"${status}\"\n",
+      )
+      let (outcome, lines) = repository->installHooks([])
+      let text = repository->textOf(".githooks/pre-push")
+      (
+        outcome,
+        lines->Array.get(1),
+        text->String.startsWith(
+          "#!/bin/bash\nstatus=0\n\n# >>> check-secrets, the lines of the push >>>\n",
+        ),
+        text->String.includes(
+          "\n# <<< check-secrets, the lines of the push <<<\n\n# >>> a step >>>\ntrue || status=1\n# <<< a step <<<\n\n# >>> check-secrets >>>\n",
+        ),
+        text->String.endsWith("\n# <<< check-secrets <<<\n\nexit \"${status}\"\n"),
+      )
+      ->expect
+      ->toEqual((
+        InPlace,
+        Some(
+          ".githooks/pre-push: updated: the block is put before the last line, and the one that reads the lines of the push right below `status=0`",
+        ),
+        true,
+        true,
+        true,
+      ))
+    },
+  )
+  "lines of pre-push that read the push and were changed are written again with the block"->test(
+    () => {
+      let repository = emptyRepository()
+      repository->installHooks([])->ignore
+      repository->write(
+        ".githooks/pre-push",
+        repository
+        ->textOf(".githooks/pre-push")
+        ->String.replace("exec 3<&0;", "exec 3< /dev/null;"),
+      )
+      let checked = repository->installHooks(["--check"])
+      let again = repository->installHooks([])
+      (
+        checked,
+        again,
+        repository->textOf(".githooks/pre-push") == CheckSecrets_HookFiles.whole(PrePush, plain),
+      )
+      ->expect
+      ->toEqual((
+        (
+          NotInPlace,
+          [
+            ".githooks/pre-commit: the block is the one of this version",
+            ".githooks/pre-push: the block is not the one this version writes for this project: run `check-secrets install-hooks`",
+          ],
+        ),
+        (
+          InPlace,
+          [
+            ".githooks/pre-commit: unchanged",
+            ".githooks/pre-push: updated: the block is written again",
+          ],
+        ),
+        true,
+      ))
+    },
+  )
 })
 
 // The installer and --check go by more than the block: by whether the hook reaches it,
@@ -321,9 +392,25 @@ let reason = ((outcome: CheckSecrets_InstallHooks.outcome, _)) =>
       text => text->String.replace("\nstatus=0\n", "\nstatus=0\n[ -z \"${SKIP:-}\" ] || exit 0\n"),
     ),
     (
-      "whose lines of the push are read from elsewhere, so that there are never any",
+      "with a step above the block, which reads the lines of the push",
       "pre-push",
-      text => text->String.replace("exec 3<&0;", "exec 3< /dev/null;"),
+      text => text->String.replace("\nstatus=0\n", "\nstatus=0\ncat > /dev/null\n"),
+    ),
+    (
+      "that sources a file under a condition above the block",
+      "pre-commit",
+      text => text->String.replace("\nstatus=0\n", "\nstatus=0\nif [ -s .h ]; then . ./.h; fi\n"),
+    ),
+    (
+      "whose last step goes on into the last line",
+      "pre-commit",
+      text =>
+        text->String.replace("\nexit \"${status}\"\n", "echo linted \\\nexit \"${status}\"\n"),
+    ),
+    (
+      "with a step below the block that counts the status down",
+      "pre-commit",
+      text => text->String.replace("\nexit \"${status}\"\n", "((status--))\nexit \"${status}\"\n"),
     ),
   ]->Array.forEach(((what, name, change)) =>
     `a ${name} ${what}: --check says no, a second run does not say "unchanged", and the file is left as it is`->test(

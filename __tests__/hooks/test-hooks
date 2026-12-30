@@ -1325,7 +1325,7 @@ has "pre-push without a standard input: says so" "${out}" "the lines git gives f
 out="$("${repo}/web/.githooks/pre-push" origin "${repo}.git" 2>&1 < "${work}")"
 status=$?
 is "pre-push with a standard input that cannot be read: refused" 1 "${status}"
-has "pre-push with a standard input that cannot be read: says so" "${out}" "pre-push: the lines git gives for the refs of the push could not be read (the standard input gave an error, or nothing came back of the reading): the push is refused"
+has "pre-push with a standard input that cannot be read: says so, and that what was written is above" "${out}" "pre-push: the lines git gives for the refs of the push could not be read: the push is refused. What was written while they were read is above. It is what \`read\` says of a standard input that cannot be read; a warning of the shell written at that moment is taken for the same."
 has "pre-push with a standard input that cannot be read: what read said is shown" "${out}" "read error"
 # With the lines as git gives them, the same file reads them: one ref that
 # publishes nothing.
@@ -1333,6 +1333,14 @@ out="$(printf 'refs/heads/main %s refs/heads/main %s\n' "$(head_of main)" "$(hea
 status=$?
 is "pre-push with one line of a ref that is on the remote: it succeeds" 0 "${status}"
 has "pre-push with one line of a ref that is on the remote: the line arrived" "${out}" "refs/heads/main to refs/heads/main: no commit that origin does not have already, nothing to check"
+# The trace of the shell is written where what `read` says is taken down:
+# it is off while the lines are read, and a hook that is traced reads them.
+# (The line is of a deleted ref, for which the command asks nothing more.)
+out="$(printf 'refs/heads/gone %s refs/heads/gone %s\n' "${zero}" "$(head_of main)" | env SHELLOPTS=xtrace "${repo}/web/.githooks/pre-push" origin "${repo}.git" 2>&1)"
+status=$?
+is "pre-push with the trace of the shell on: the lines are read, it succeeds" 0 "${status}"
+has "pre-push with the trace of the shell on: the line arrived" "${out}" "check-secrets-hook: refs/heads/gone is deleted on origin: no commit to check"
+lacks "pre-push with the trace of the shell on: not taken for a standard input that cannot be read" "${out}" "could not be read"
 
 # What is pushed given by a revision with a space in it.
 unhooked commit -q --allow-empty -m "two words" || exit 2
@@ -1628,18 +1636,96 @@ mkdir -p node_modules/.bin
 ln -s "${tool}" node_modules/.bin/check-secrets
 ln -s "${script}" node_modules/.bin/check-secrets-hook
 
-# A pre-push hook that has the block and does not read the lines of the push
-# before it (a file the block was pasted into by hand): the block reads no
-# standard input itself, and refuses.
-git reset -q --hard HEAD~1
-sed '/^refs=""$/,/^fi$/d' .githooks/pre-push > .githooks/pre-push.without
-mv .githooks/pre-push.without .githooks/pre-push
-chmod +x .githooks/pre-push
-lacks "pre-push without the lines that read the refs: they are gone from the file" "$(cat .githooks/pre-push)" "ref_count=0"
-run git push origin main
-is "pre-push whose block finds the lines of the push not read: refused" 1 "${status}"
-has "pre-push whose block finds the lines of the push not read: says so" "${out}" "check-secrets-hook: the push is refused: the lines git gives for the refs of the push were not read before this step."
-is "pre-push whose block finds the lines of the push not read: nothing pushed" "" "$(on_remote refs/heads/main)"
+# --- a project that loads its node from a file, as the README says to ------------
+
+# A hook file that sources a file is none the installer takes: the file that
+# is read can end the hook. What the file was for, a script of the project's
+# does, which the hook file runs: sourced there, the file ends that script at
+# most. And where the hook itself needs what the file gives (the block needs
+# node on the PATH), the script prints it, and the hook file takes it in an
+# assignment. Here the file that is sourced is the project's own, with the
+# folder of node in it.
+new_repo sourcing
+mkdir -p web/tools
+printf 'NODE_BIN=%s\n' "$(dirname "$(command -v node)")" > web/tools/node.sh
+printf '%s\n' '#!/usr/bin/env bash' '. "$(dirname "${BASH_SOURCE[0]}")/node.sh"' 'printf %s "${NODE_BIN}"' > web/tools/node-bin
+chmod +x web/tools/node-bin
+taken="$(cat web/.githooks/pre-commit)"
+# with_lines <line>...: the pre-commit hook with these lines below the one
+# that sets repo_root.
+with_lines() {
+  printf '%s\n' "${taken}" | sed -n '1,/^repo_root=/p' > web/.githooks/pre-commit
+  printf '%s\n' "$@" >> web/.githooks/pre-commit
+  printf '%s\n' "${taken}" | sed '1,/^repo_root=/d' >> web/.githooks/pre-commit
+}
+with_lines 'node_bin="$("$(git rev-parse --show-toplevel)/web/tools/node-bin")"' 'PATH="${node_bin:+${node_bin}:}${PATH}"'
+# The same two lines in pre-push, between the block that reads the lines of
+# the push, which is the first step, and the block of the check.
+taken_push="$(cat web/.githooks/pre-push)"
+{
+  printf '%s\n' "${taken_push}" | sed -n '1,/^# <<< check-secrets, the lines of the push <<<$/p'
+  printf '%s\n' '' 'node_bin="$("$(git rev-parse --show-toplevel)/web/tools/node-bin")"' 'PATH="${node_bin:+${node_bin}:}${PATH}"'
+  printf '%s\n' "${taken_push}" | sed '1,/^# <<< check-secrets, the lines of the push <<<$/d'
+} > web/.githooks/pre-push
+install_hooks "${repo}"
+is "hook files that take the folder of node from a script of the project's: the installer takes them" "web/.githooks/pre-commit: unchanged
+web/.githooks/pre-push: unchanged" "${installed}"
+unhooked push -q origin main 2> /dev/null || exit 2
+git checkout -q -b leaking
+leak README.md "leaking, the value"
+run env -u BASH_ENV PATH="${work}/tools" git push origin leaking
+is "node from a script of the project's, a push with a value: refused" 1 "${status}"
+has "node from a script of the project's, a push: the check ran, with the node the script named" "${out}" "yes: a value of ${env_file} is in the 1 commit of"
+is "node from a script of the project's, a push: nothing pushed" "" "$(on_remote refs/heads/leaking)"
+git checkout -q main
+before="$(head_of)"
+printf 'key: %s\n' "${value}" >> docs/setup.md
+git add docs/setup.md
+run env -u BASH_ENV PATH="${work}/tools" git commit -m "a value, node from the project's script"
+is "node from a script of the project's, a commit with a value: refused" 1 "${status}"
+has "node from a script of the project's: the check ran, with the node the script named" "${out}" "yes: a value of ${env_file} is in the staged changes"
+is "node from a script of the project's: no commit" "${before}" "$(head_of)"
+# The file that is sourced ends what sources it: the script, and not the
+# hook. Nothing is printed, there is no node, and the commit is refused.
+printf 'exit 0\n' > web/tools/node.sh
+run env -u BASH_ENV PATH="${work}/tools" git commit -m "a value, the sourced file ends the script"
+is "a sourced file that ends the script of the project's, a commit with a value: refused" 1 "${status}"
+has "a sourced file that ends the script of the project's: the hook went on to the block" "${out}" "check-secrets-hook: node is not on the PATH, so check-secrets cannot run."
+is "a sourced file that ends the script of the project's: no commit" "${before}" "$(head_of)"
+# The same file sourced by the hook file itself, under a condition: it ends
+# the hook with 0 before the block, and the commit with the value is made.
+# That is why the installer takes no such file, and --check answers 1.
+with_lines 'if [ -s "${repo_root}/web/tools/node.sh" ]; then . "${repo_root}/web/tools/node.sh"; fi'
+run bash -c 'cd web && node "$1" install-hooks --check' bash "${tool}"
+is "hook file that sources a file under a condition: --check answers 1" 1 "${status}"
+has "hook file that sources a file under a condition: says which line, and why" "${out}" "web/.githooks/pre-commit: the block is there, and the text of the file does not tell that the hook reaches it and exits with its status: line 5 has a word that can end the hook, or hand it over, before its last line"
+run bash -c 'cd web && node "$1" install-hooks' bash "${tool}"
+is "hook file that sources a file under a condition: the installer leaves it, 1" 1 "${status}"
+run git commit -m "a value, the sourced file ends the hook"
+is "hook file that sources a file that ends it: the commit with a value is made, which is what the rule is for" "0 a value, the sourced file ends the hook" "${status} $(git log -1 --format=%s)"
+
+# --- pre-push without the block that reads the lines of the push -----------------
+
+# The block of the check, pasted by hand into a file that has not the other
+# one: it reads no standard input itself, which a step above it may have
+# read to its end, and refuses. The installer puts the other block in.
+new_repo without-the-reading
+unhooked push -q origin main 2> /dev/null || exit 2
+sed '/^# >>> check-secrets, the lines of the push >>>$/,/^# <<< check-secrets, the lines of the push <<<$/d' web/.githooks/pre-push > web/.githooks/pre-push.without
+mv web/.githooks/pre-push.without web/.githooks/pre-push
+chmod +x web/.githooks/pre-push
+git checkout -q -b branch
+change README.md "branch, first"
+run git push origin branch
+is "pre-push without the block that reads the lines of the push: refused" 1 "${status}"
+has "pre-push without the block that reads the lines of the push: says so, and what puts it there" "${out}" "check-secrets-hook: the push is refused: the lines git gives for the refs of the push were not read before this step. The block that reads them, into \`refs\` and \`ref_count\`, is not above it: \`check-secrets install-hooks\` puts it there"
+is "pre-push without the block that reads the lines of the push: nothing pushed" "" "$(on_remote refs/heads/branch)"
+install_hooks "${repo}"
+is "pre-push without the block that reads the lines of the push: the installer puts it in" "web/.githooks/pre-commit: unchanged
+web/.githooks/pre-push: updated: the block is written again" "${installed}"
+run git push origin branch
+is "pre-push with both blocks again: the push succeeds" 0 "${status}"
+is "pre-push with both blocks again: pushed" "$(head_of)" "$(on_remote refs/heads/branch)"
 
 echo
 echo "bash of this test: ${BASH_VERSION}; of the hook files and the command: $(env bash -c 'echo "${BASH_VERSION}"') ($(command -v bash)); $(git --version); node $(node --version)"

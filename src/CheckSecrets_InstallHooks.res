@@ -313,7 +313,7 @@ let parses = (~cwd, ~environment) =>
   let byHand = (reason, hook, project) =>
     `to be pasted by hand: ${reason}. Where the block goes in such a file is not guessed at. It belongs at the top level of the file (in no function, and before anything that ends the hook: an \`exec\`, an \`exit\`), where \`status\` is what the hook exits with${switch hook {
       | CheckSecrets_HookFiles.PreCommit => ""
-      | PrePush => ", after the lines that read the refs of the push"
+      | PrePush => ", below the block that reads the lines git gives for the refs of the push; that one is the first step of the hook, right below `status=0`, since a standard input can be read once"
       }}. ${shown(hook, project)}`
 
   // What is said of a file that has the block where the hook may not reach it.
@@ -329,7 +329,13 @@ let parses = (~cwd, ~environment) =>
       let written = (text, done) => path->write(text)->Result.map(() => (true, done))
       switch file->CheckSecrets_HookFiles.place(hook, project->inBytes, ~parses) {
       | Created(text) => text->written("created")
-      | Added(text) => text->written("updated: the block is put before the last line")
+      | Added(text) =>
+        text->written(
+          switch hook {
+          | PreCommit => "updated: the block is put before the last line"
+          | PrePush => "updated: the block is put before the last line, and the one that reads the lines of the push right below `status=0`"
+          },
+        )
       | Replaced(text) => text->written("updated: the block is written again")
       | Unchanged if path->executable => Ok((true, "unchanged"))
       | Unchanged =>

@@ -8,7 +8,9 @@
 // that refuses sets `status=1`, so that one attempt shows every refusal. The block of
 // check-secrets is one such step. It finds the package (the hook has to, before it can
 // run anything of it) and runs the package's command for hooks, bin/check-secrets-hook,
-// which does the rest and whose header says what that is.
+// which does the rest and whose header says what that is. In pre-push the installer has
+// a second block, the first step of the hook: it reads the lines git gives the hook,
+// once, for every step below it. Both are the installer's to write again.
 //
 // The block is written for the shell of the frame, bash, and uses nothing a POSIX shell
 // does not have.
@@ -37,6 +39,10 @@ type project = {folder: string, node: string, install: string}
 // project's.
 let first = "# >>> check-secrets >>>"
 let last = "# <<< check-secrets <<<"
+
+// The two marker lines of the block of pre-push that reads the lines of the push.
+let firstOfReading = "# >>> check-secrets, the lines of the push >>>"
+let lastOfReading = "# <<< check-secrets, the lines of the push <<<"
 
 // The last line of a frame, as the installer writes it, and as a file that is there may
 // have it.
@@ -86,11 +92,10 @@ let ends = `exit "\${status}"`
         "# a new branch, a force push, a tag and a deleted ref, and what else is not",
         "# seen, is in the README of the package, \"Hooks\".",
         "#",
-        "# The lines git gives for the refs of the push are the frame's: it reads",
-        "# them once, before the steps, into `refs`, with their number in",
-        "# `ref_count`. This step reads no standard input itself, which a step",
-        "# before it may have read to its end, and refuses a push whose lines were",
-        "# not read that way.",
+        "# The lines git gives for the refs of the push are read once, by the block",
+        "# at the top of the hook, into `refs`, with their number in `ref_count`.",
+        "# This step reads no standard input itself, and refuses a push whose lines",
+        "# were not read that way.",
         "#",
       ]
     }
@@ -187,7 +192,7 @@ let ends = `exit "\${status}"`
       | PreCommit => ["if [ -n \"${check_secrets_hook}\" ]; then"]
       | PrePush => [
           "if [ \"${ref_count+read}\" != 'read' ]; then",
-          "  echo \"check-secrets-hook: the push is refused: the lines git gives for the refs of the push were not read before this step. The hook reads them once, into \\`refs\\` and \\`ref_count\\`, before its steps (the README of @greenfinity/check-secrets, \\\"Hooks\\\").\" >&2",
+          "  echo \"check-secrets-hook: the push is refused: the lines git gives for the refs of the push were not read before this step. The block that reads them, into \\`refs\\` and \\`ref_count\\`, is not above it: \\`check-secrets install-hooks\\` puts it there (the README of @greenfinity/check-secrets, \\\"Hooks\\\").\" >&2",
           "  status=1",
           "elif [ -n \"${check_secrets_hook}\" ]; then",
         ]
@@ -209,32 +214,44 @@ let block = (hook, project) =>
   ->Array.concat(hook->found)
   ->Array.concat(hook->decides)
 
-// The lines of the frame that read what git gives a pre-push hook on its standard
-// input, once, for every step. A pre-push file that is there gets the block only when it
-// has these lines as they stand, right after its `status=0`: the block refuses a push
-// whose lines were not read, and a standard input can be read once.
+// The lines of the block of pre-push that reads what git gives the hook on its standard
+// input, once, for every step of the hook, between its two marker lines and without
+// them. It is the first step, right below `status=0`: a standard input is read once.
 //
 // `read` ends with 1 at the end of the lines and with 1 when it could not read (a
 // standard input that is a folder, say): the status does not tell the two apart, in bash
 // 3.2 or in a later one. What `read` says of a failure is the one sign of it. So the
 // lines are read where that can be taken down without a file, in a process
 // substitution, and three things come back from there, a NUL after each: what was said,
-// the lines, their number. Something said, or no number: the push is refused.
-let reads = [
+// the lines, their number. Something said, or no number: the push is refused, and what
+// was said is shown. A trace of the shell (set -x, SHELLOPTS=xtrace) would be written
+// there too, and taken for an error: it is turned off for the reading.
+let reading = [
+  "# Written by `check-secrets install-hooks` (@greenfinity/check-secrets), and",
+  "# written again by its next run: change nothing between the two marker lines",
+  "# by hand.",
+  "#",
+  "# Reads the lines git gives for the refs of the push, once, into `refs`, with",
+  "# their number in `ref_count`, for the steps below: a step takes them from",
+  "# there (`printf '%s' \"${refs}\" | a-step`) and sets neither. It is the first",
+  "# step of the hook, since a standard input can be read once.",
+  "#",
+  "# `read` ends with 1 at the end of the lines and with 1 when it could not",
+  "# read, so what it says of a failure is the one sign of it. The lines are",
+  "# read where that can be taken down, with the trace of the shell off (it is",
+  "# written to the same place), and three things come back, a NUL after each:",
+  "# what was said, the lines, their number.",
   `refs=""`,
   `ref_count=""`,
   `ref_said=""`,
   "if { exec 3<&0; } 2> /dev/null; then",
-  "  # `read` ends with 1 at the end of the lines and with 1 when it could not",
-  "  # read, so what it says of a failure is the one sign of it. The lines are",
-  "  # read where that can be taken down, and three things come back, a NUL",
-  "  # after each: what was said, the lines, their number.",
   "  {",
   "    IFS= read -r -d '' ref_said",
   "    IFS= read -r -d '' refs",
   "    IFS= read -r -d '' ref_count",
   "  } < <(",
   "    {",
+  "      { set +x; } 2> /dev/null",
   "      ref_count=0",
   `      while IFS= read -r ref_line <&3 || [ -n "\${ref_line}" ]; do`,
   `        [ -n "\${ref_line}" ] || continue`,
@@ -248,16 +265,20 @@ let reads = [
   "  exec 3<&-",
   `  if [ -n "\${ref_said}" ]; then`,
   `    printf '%s' "\${ref_said}" >&2`,
-  `    ref_count=""`,
+  `    echo "pre-push: the lines git gives for the refs of the push could not be read: the push is refused. What was written while they were read is above. It is what \\\`read\\\` says of a standard input that cannot be read; a warning of the shell written at that moment is taken for the same." >&2`,
+  "    status=1",
+  `    refs=""`,
+  "    ref_count=0",
+  "  else",
+  `    case "\${ref_count}" in`,
+  "      '' | *[!0-9]*)",
+  `        echo "pre-push: the lines git gives for the refs of the push could not be read: the push is refused. Nothing came back of the reading (the shell could not make the process substitution it is done in)." >&2`,
+  "        status=1",
+  `        refs=""`,
+  "        ref_count=0",
+  "        ;;",
+  "    esac",
   "  fi",
-  `  case "\${ref_count}" in`,
-  "    '' | *[!0-9]*)",
-  `      echo "pre-push: the lines git gives for the refs of the push could not be read (the standard input gave an error, or nothing came back of the reading): the push is refused" >&2`,
-  "      status=1",
-  `      refs=""`,
-  "      ref_count=0",
-  "      ;;",
-  "  esac",
   "else",
   `  echo "pre-push: the lines git gives for the refs of the push could not be read (no standard input): the push is refused" >&2`,
   "  status=1",
@@ -277,14 +298,14 @@ let reads = [
         "# hook's last line exits with the status.",
         "#",
         "# Adding a step: a new block before the last line, with nothing shared with",
-        "# the other blocks except `status`. No `exec` and no `exit` inside a block:",
-        "# either would skip the steps after it.",
+        "# the other blocks except `status`, which a step sets to 1 and to nothing",
+        "# else. No `exec` and no `exit` inside a block: either would skip the steps",
+        "# after it.",
         "",
         "status=0",
         "",
       ]
-    | PrePush =>
-      [
+    | PrePush => [
         "#!/usr/bin/env bash",
         "",
         "# Pre-push hook: the steps below run in the order written, each in a block",
@@ -293,35 +314,56 @@ let reads = [
         "#",
         "# git gives the hook the remote's name and URL as arguments, and one line",
         "# for each ref of the push on the standard input: <local ref> <local name>",
-        "# <remote ref> <remote name>. The lines are read once, into `refs`, with",
-        "# their number in `ref_count`, and a step that needs them gets them on its",
-        "# own standard input. They are read with the shell's own `read`: no command",
-        "# and no temporary file whose failure would look like a push without refs.",
-        "# A standard input that is not there, or that cannot be read, is not \"no",
-        "# refs\": the push is refused.",
+        "# <remote ref> <remote name>. The first step reads the lines, once, into",
+        "# `refs`, with their number in `ref_count`, and a step that needs them gets",
+        "# them from there. No step stands above that one.",
         "#",
         "# Adding a step: a new block before the last line, with nothing shared with",
-        "# the other blocks except `status`, `refs` and `ref_count`. No `exec` and no",
-        "# `exit` inside a block: either would skip the steps after it.",
+        "# the other blocks except `status`, which a step sets to 1 and to nothing",
+        "# else, and `refs` and `ref_count`, which a step reads and does not set. No",
+        "# `exec` and no `exit` inside a block: either would skip the steps after it.",
         "",
         "status=0",
+        "",
       ]
-      ->Array.concat(reads)
-      ->Array.concat([""])
     }
 
   let text = lines => lines->Array.join("\n") ++ "\n"
-
-  let marked = (hook, project) => [first]->Array.concat(block(hook, project))->Array.concat([last])
 )
 
-// The file the installer makes where there is none: the frame, and the block as its one
-// step.
+// What the installer writes into a hook file: a block of lines between its two marker
+// lines, and where it goes in a file that has none.
+type where =
+  // Right below `status=0`, before the steps the file has.
+  | AtTheTop
+  // Before the frame's last line, after the steps the file has.
+  | AtTheEnd
+type part = {first: string, last: string, lines: array<string>, where: where}
+
+%%private(
+  // The blocks of a hook, in the order they stand in: the one of the check, and above it
+  // in pre-push the one that reads the lines of the push.
+  let partsOf = (hook, project) => {
+    let check = {first, last, lines: block(hook, project), where: AtTheEnd}
+    switch hook {
+    | PreCommit => [check]
+    | PrePush => [
+        {first: firstOfReading, last: lastOfReading, lines: reading, where: AtTheTop},
+        check,
+      ]
+    }
+  }
+
+  let marked = ({first, last, lines}) => [first]->Array.concat(lines)->Array.concat([last])
+)
+
+// The file the installer makes where there is none: the frame, and its blocks as the
+// steps.
 let whole = (hook, project) =>
   hook
   ->frame
-  ->Array.concat(marked(hook, project))
-  ->Array.concat(["", ends])
+  ->Array.concat(hook->partsOf(project)->Array.flatMap(part => part->marked->Array.concat([""])))
+  ->Array.concat([ends])
   ->text
 
 // What becomes of a hook file.
@@ -350,22 +392,41 @@ type placed =
 //     the block;
 //   - the last line that is not empty is `exit "${status}"` (or the same without the
 //     quotes or the braces), below the block;
-//   - in pre-push, the lines that read the refs of the push (`reads`) as they stand,
-//     right below `status=0` and above the block;
-//   - outside the block and those lines, no line that is not a comment has a word that
-//     can end the hook or hand it over before its last line (exit, exec, return, eval,
-//     source or `.`, trap, kill), a here-document (which can take the lines below it for
-//     its text), anything that sets `status` but `status=1`, or, in pre-push, anything
-//     that sets `refs` or `ref_count`. The words are looked for wherever they stand in
-//     such a line, in a string too: what they do there is not read;
-//   - the line above the block does not end with a backslash;
-//   - bash reads what stands above the block as whole commands, and what stands above
+//   - in pre-push, the block that reads the lines of the push, with nothing but
+//     comments and empty lines between `status=0` and it, and above the block of the
+//     check: it reads the standard input, which can be read once, and no step comes
+//     before it;
+//   - outside the blocks, no line that is not a comment has
+//       - a word that can end the hook or hand it over before its last line: exit, exec,
+//         return, eval, source, trap, kill, or a `.` that stands as a word of its own
+//         before another word;
+//       - a here-document, which can take the lines below it for its text;
+//       - the word `status`, but as `status=1`, a word of its own;
+//       - in pre-push, the word `ref_count` but as `${ref_count}` or `$ref_count`, or the
+//         word `refs` but as `${refs}`, `${refs-}`, `$refs`, or before a `/` and a name
+//         (refs/heads/main);
+//   - neither the line above a block nor the line above the last line ends with a
+//     backslash, which would join the next line to it;
+//   - bash reads what stands above each block as whole commands, and what stands above
 //     the last line too (`parses`: bash -n). So neither is inside something that was
 //     opened above it and is closed below: an `if`, a function, a quote.
 //
-// What this does not see: a command that ends the hook by another name (a script of the
-// project that kills its parent), and what a step does to the hook's own state by means
-// that are no words of the list.
+// The words are looked for wherever they stand in a line, and not where a command can
+// begin: where that is, only a reader of the shell's whole grammar knows (after a
+// reserved word, an operator, an assignment before a command, `command` and `builtin`,
+// a `!`, a `time`, and more), and a list of such places is a list with gaps. So a `.`
+// that is a word of its own before another word is taken for the command that reads a
+// file, also where it is an argument (`find . -name x`), and `status` for the variable,
+// also where it is another word (`git status`). A step that needs one of them has it in
+// a script of its own, which the step runs.
+//
+// A line that follows a line ending with a backslash is no comment, whatever it begins
+// with: the shell joins it to the line above.
+//
+// What this does not see is what is written so as not to be seen, or what is no word at
+// all: a word with a part of it quoted or escaped, lines of a quote that begin with a
+// `#`, a `set -n`, a first line that names something else than a shell to run the file.
+// The conditions guard against mistakes.
 %%private(
   // The places of a line among these lines.
   let placesOf = (lines, line) =>
@@ -373,15 +434,24 @@ type placed =
       found == line ? places->Array.concat([index]) : places
     )
 
-  // Whether these lines stand in those, one after the other, from this place on.
-  let standAt = (lines, these, place) =>
-    these->Array.everyWithIndex((line, index) => lines->Array.get(place + index) == Some(line))
-
-  // A line that does nothing: an empty one, or a comment.
-  let silent = line => {
+  // A line that does nothing by itself: an empty one, or a comment.
+  let plain = line => {
     let line = line->String.trim
     line == "" || line->String.startsWith("#")
   }
+
+  let continues = line => line->String.trimEnd->String.endsWith("\\")
+
+  // For each line, whether it does nothing: an empty one or a comment, that the line
+  // above does not go on into.
+  let silences = lines =>
+    lines->Array.reduce([], (silences, line) => {
+      let joined = switch (silences->Array.at(-1), lines->Array.get(silences->Array.length - 1)) {
+      | (Some(false), Some(above)) => above->continues
+      | _ => false
+      }
+      silences->Array.concat([line->plain && !joined])
+    })
 
   // The place of the frame's last line: the last line of the file that is not empty,
   // when it is one of the forms of that line.
@@ -398,84 +468,100 @@ type placed =
 
   // A word that can end the hook or hand it over, as a word of its own.
   let ending = /(^|[^A-Za-z0-9_.\/-])(exit|exec|return|eval|source|trap|kill)($|[^A-Za-z0-9_.\/-])/
-  let sourcing = /(^|[;&|({])\s*\.\s+\S/
-  let settingStatus = /(^|[^A-Za-z0-9_])status\s*\+?=|(^|[^A-Za-z0-9_])(unset|read|local|declare|typeset|readonly|export|let)\s[^;&|]*status($|[^A-Za-z0-9_])/
-  let statusToOne = /(^|[^A-Za-z0-9_])status=1(?![A-Za-z0-9_"'$\\{])/g
-  let settingRefs = /(^|[^A-Za-z0-9_])(refs|ref_count)\s*\+?=|(^|[^A-Za-z0-9_])(unset|read|local|declare|typeset|readonly|export|let)\s[^;&|]*(refs|ref_count)($|[^A-Za-z0-9_])/
+  // A `.` as a word of its own, before another word (and not before what ends a
+  // command): wherever it stands.
+  let sourcing = /(^|[\s;&|(){}!`])\.\s+[^\s;&|)}]/
+
+  // A name as a word of its own.
+  let word = name => RegExp.fromString(`(^|[^A-Za-z0-9_])${name}($|[^A-Za-z0-9_])`)
+  let status = "status"->word
+  let statusToOne = /(^|\s)status=1(?=$|[\s;])/g
+  let refCount = "ref_count"->word
+  let refCountRead = /\$\{ref_count\}|\$ref_count(?![A-Za-z0-9_])/g
+  let refs = "refs"->word
+  let refsRead = /\$\{refs-?\}|\$refs(?![A-Za-z0-9_])|(^|[^A-Za-z0-9_])refs(?=\/[A-Za-z])/g
 
   // Why a line outside the block cannot stand in a hook file with the block: None when
   // nothing in it says so.
   let wrongIn = (line, hook) =>
     if ending->RegExp.test(line) || sourcing->RegExp.test(line) {
       Some(
-        "has a word that can end the hook, or hand it over, before its last line (exit, exec, return, eval, source, trap, kill): whether the block is reached, and the hook exits with its status, is not guessed at",
+        "has a word that can end the hook, or hand it over, before its last line (exit, exec, return, eval, source or a `.` of its own, trap, kill): whether the block is reached, and the hook exits with its status, is not guessed at",
       )
     } else if line->String.includes("<<") {
       Some("has a here-document, which can take the lines below it for its text")
-    } else if settingStatus->RegExp.test(line->String.replaceRegExp(statusToOne, "$1")) {
-      Some("sets `status` otherwise than to 1: the status of the block could be lost")
-    } else if hook == PrePush && settingRefs->RegExp.test(line) {
-      Some("sets `refs` or `ref_count`, which the frame read for the block")
+    } else if status->RegExp.test(line->String.replaceRegExp(statusToOne, "$1")) {
+      Some(
+        "has the word `status` otherwise than as `status=1`: whether it sets the status of the hook, which the block set, is not guessed at",
+      )
+    } else if (
+      hook == PrePush &&
+        (refCount->RegExp.test(line->String.replaceRegExp(refCountRead, "")) ||
+          refs->RegExp.test(line->String.replaceRegExp(refsRead, "$1")))
+    ) {
+      Some(
+        "has the word `refs` or `ref_count` otherwise than to read it (`${refs}`, `${ref_count}`): the block read them for every step",
+      )
     } else {
       None
     }
 
-  // Whether the hook file of these lines is one in which a block that stands from
-  // `from` to `to_` (to_ < from: it is not there yet, and goes before the line at
-  // `from`) is reached and has its status kept: Ok, or why not.
-  let framed = (lines, hook, ~from, ~to_, ~parses) => {
-    let above = lines->Array.slice(~start=0, ~end=from)
+  // Whether the hook file of these lines is one in which the blocks, which stand at
+  // these places (from the first marker line to the last, in their order), are reached
+  // and the status is kept: Ok, or why not.
+  let framed = (lines, hook, ~places, ~parses) => {
+    let silent = lines->silences
+    let isSilent = index => silent->Array.get(index)->Option.getOr(true)
+    let between = (from, to_) =>
+      Array.fromInitializer(~length=max(0, to_ - from), index => from + index)
+    let inBlock = index => places->Array.some(((from, to_)) => index >= from && index <= to_)
+    // Whether the last line of these that does something goes on into the next.
+    let goesOn = lines =>
+      lines
+      ->Array.findLastIndex(line => !(line->plain))
+      ->(index => index >= 0 && lines->Array.getUnsafe(index)->continues)
+    let top = places->Array.get(0)->Option.mapOr(0, ((from, _)) => from)
+    let bottom = places->Array.at(-1)->Option.mapOr(0, ((_, to_)) => to_)
+    // The blocks stand one below the other, in their order.
+    let ordered =
+      places->Array.everyWithIndex(((from, _), index) =>
+        index == 0 || places->Array.get(index - 1)->Option.mapOr(true, ((_, above)) => above < from)
+      )
     switch (lines->placesOf("status=0"), lines->placeOfExit) {
     | ([status], Some(exit))
-      if status < from &&
-      exit > to_ &&
-      exit >= from &&
-      above
-      ->Array.slice(~start=0, ~end=status)
-      ->Array.every(silent) =>
-      // The lines that read the refs of the push: the first lines below `status=0` that
-      // are no comments.
-      let reading = switch hook {
-      | PreCommit => Some((0, -1))
-      | PrePush =>
-        let place =
-          lines->Array.findIndexWithIndex((line, index) => index > status && !(line->silent))
-        place >= 0 && lines->standAt(reads, place) && place + reads->Array.length <= from
-          ? Some((place, place + reads->Array.length - 1))
-          : None
-      }
-      switch reading {
-      | None =>
-        Error(
-          "it does not read the lines git gives for the refs of the push as the block needs them: once, right below `status=0` and above the block, into `refs` and `ref_count`, with the lines this version writes for it",
+      if status < top && exit > bottom && between(0, status)->Array.every(isSilent) =>
+      let wrong =
+        lines
+        ->Array.mapWithIndex((line, index) =>
+          index->isSilent || index == status || index == exit || index->inBlock
+            ? None
+            : line
+              ->wrongIn(hook)
+              ->Option.map(why => `line ${(index + 1)->Int.toString} ${why}`)
         )
-      | Some((readFrom, readTo)) =>
-        let wrong =
-          lines
-          ->Array.mapWithIndex((line, index) =>
-            line->silent ||
-            index == status ||
-            index == exit ||
-            index >= from && index <= to_ ||
-            (index >= readFrom && index <= readTo)
-              ? None
-              : line
-                ->wrongIn(hook)
-                ->Option.map(why => `line ${(index + 1)->Int.toString} ${why}`)
-          )
-          ->Array.findMap(found => found)
-        let continued =
-          above
-          ->Array.findLast(line => !(line->silent))
-          ->Option.mapOr(false, line => line->String.trimEnd->String.endsWith("\\"))
+        ->Array.findMap(found => found)
+      let aboves =
+        places
+        ->Array.map(((from, _)) => lines->Array.slice(~start=0, ~end=from))
+        ->Array.concat([lines->Array.slice(~start=0, ~end=exit)])
+      if !ordered {
+        Error(
+          "its blocks do not stand in their order: the one that reads the lines of the push above the one of the check",
+        )
+      } else if hook == PrePush && !(between(status + 1, top)->Array.every(isSilent)) {
+        Error(
+          "the block that reads the lines of the push is not the first step of the hook, right below `status=0`: a standard input can be read once, and a step above the block could have read it",
+        )
+      } else {
         switch wrong {
         | Some(why) => Error(why)
-        | None if continued =>
-          Error("the line above the block ends with a backslash, which joins the next line to it")
-        | None
-          if !(above->text->parses) || !(lines->Array.slice(~start=0, ~end=exit)->text->parses) =>
+        | None if aboves->Array.some(goesOn) =>
           Error(
-            "bash does not read what stands above the block, or above the last line, as whole commands (`bash -n`): the block or the last line would be inside something that is opened above it (an `if`, a function, a quote), or bash could not be asked",
+            "the line above a block, or above the last line, ends with a backslash, which joins the next line to it: the block would not be run as it is written, or the hook would not exit with its status",
+          )
+        | None if !(aboves->Array.every(above => above->text->parses)) =>
+          Error(
+            "bash does not read what stands above a block, or above the last line, as whole commands (`bash -n`): the block or the last line would be inside something that is opened above it (an `if`, a function, a quote), or bash could not be asked",
           )
         | None => Ok()
         }
@@ -484,61 +570,105 @@ type placed =
     }
   }
 
-  // The block put into a file that has none: before the frame's last line, with an empty
-  // line on either side of it.
-  let added = (lines, hook, project, ~before) => {
+  // A block put into lines that have none of it, before the line at this place, with an
+  // empty line on either side of it.
+  let put = (lines, part, ~before) => {
     let above = lines->Array.slice(~start=0, ~end=before)
-    let spaced = switch above->Array.at(-1) {
-    | Some("") | None => above
-    | Some(_) => above->Array.concat([""])
-    }
-    spaced
-    ->Array.concat(marked(hook, project))
-    ->Array.concat([""])
-    ->Array.concat(lines->Array.slice(~start=before))
-    ->Array.join("\n")
+    let below = lines->Array.slice(~start=before)
+    above
+    ->Array.concat(
+      switch above->Array.at(-1) {
+      | Some("") | None => []
+      | Some(_) => [""]
+      },
+    )
+    ->Array.concat(part->marked)
+    ->Array.concat(
+      switch below->Array.get(0) {
+      | Some("") => []
+      | Some(_) | None => [""]
+      },
+    )
+    ->Array.concat(below)
   }
+
+  // Where a block stands in these lines: its two marker lines, each once and in their
+  // order. Ok(None) when neither is there, an Error when they are no pair.
+  let placeOf = (lines, {first, last}) =>
+    switch (lines->placesOf(first), lines->placesOf(last)) {
+    | ([from], [to_]) if from < to_ => Ok(Some((from, to_)))
+    | ([], []) => Ok(None)
+    | _ => Error()
+    }
+
+  // The lines with this block as this version writes it: written again where it
+  // stands, or put in where it goes. An Error when the file has not the line the block
+  // goes by.
+  let withPart = (lines, part) =>
+    switch lines->placeOf(part) {
+    | Error() => Error(shape)
+    | Ok(Some((from, to_))) =>
+      Ok(
+        lines
+        ->Array.slice(~start=0, ~end=from + 1)
+        ->Array.concat(part.lines)
+        ->Array.concat(lines->Array.slice(~start=to_)),
+      )
+    | Ok(None) =>
+      switch (part.where, lines->placesOf("status=0"), lines->placeOfExit) {
+      | (AtTheTop, [status], Some(_)) => Ok(lines->put(part, ~before=status + 1))
+      | (AtTheEnd, _, Some(exit)) => Ok(lines->put(part, ~before=exit))
+      | _ => Error(shape)
+      }
+    }
 )
 
 // What becomes of the hook file of this text, None where there is no file, for this hook
-// of this project. A file is changed between the two marker lines or, when it has
-// neither of them, by the block put before its last line; never anywhere else. And only
-// a file in which the block does its work, as far as its text tells (the conditions are
-// above `framed`): any other is left as it is. `parses` says whether bash reads a text as
+// of this project. A file is changed between the marker lines of a block or, where it
+// has not the block, by the block put into it: the one of the check before the last
+// line, after the steps the file has; the one of pre-push that reads the lines of the
+// push right below `status=0`, before them. Never anywhere else. And only a file in
+// which the blocks do their work, as far as its text tells (the conditions are above
+// `framed`): any other is left as it is. `parses` says whether bash reads a text as
 // whole commands, without running any.
 let place = (file, hook, project, ~parses) =>
   switch file {
   | None => Created(whole(hook, project))
   | Some(file) =>
     let lines = file->String.split("\n")
-    switch (lines->placesOf(first), lines->placesOf(last)) {
-    | ([from], [to_]) if from < to_ =>
-      switch lines->framed(hook, ~from, ~to_, ~parses) {
-      | Error(reason) => Unsound(reason)
-      | Ok() =>
-        let between = lines->Array.slice(~start=from + 1, ~end=to_)
-        let block = block(hook, project)
-        between == block
-          ? Unchanged
-          : Replaced(
-              lines
-              ->Array.slice(~start=0, ~end=from + 1)
-              ->Array.concat(block)
-              ->Array.concat(lines->Array.slice(~start=to_))
-              ->Array.join("\n"),
-            )
-      }
-    | ([], []) =>
-      switch lines->placeOfExit {
-      | None => ByHand(shape)
-      | Some(exit) =>
-        switch lines->framed(hook, ~from=exit, ~to_=exit - 1, ~parses) {
-        | Error(reason) => ByHand(reason)
-        | Ok() => Added(lines->added(hook, project, ~before=exit))
+    let parts = hook->partsOf(project)
+    let found = parts->Array.map(part => lines->placeOf(part))
+    // Whether the block of the check is in the file: the last of the blocks.
+    let has = switch found->Array.at(-1) {
+    | Some(Ok(Some(_))) => true
+    | _ => false
+    }
+    let left = reason => has ? Unsound(reason) : ByHand(reason)
+    if found->Array.some(Result.isError) {
+      ByHand(
+        `its marker lines are not one pair, \`${first}\` and after it \`${last}\`, each once${hook ==
+            PrePush
+            ? `, and the same of \`${firstOfReading}\` and \`${lastOfReading}\``
+            : ""}`,
+      )
+    } else {
+      switch parts->Array.reduce(Ok(lines), (lines, part) =>
+        lines->Result.flatMap(lines => lines->withPart(part))
+      ) {
+      | Error(reason) => left(reason)
+      | Ok(written) =>
+        let places = parts->Array.filterMap(part =>
+          switch written->placeOf(part) {
+          | Ok(place) => place
+          | Error() => None
+          }
+        )
+        switch written->framed(hook, ~places, ~parses) {
+        | Error(reason) => left(reason)
+        | Ok() if written == lines => Unchanged
+        | Ok() => has ? Replaced(written->Array.join("\n")) : Added(written->Array.join("\n"))
         }
       }
-    | _ =>
-      ByHand(`its marker lines are not one pair, \`${first}\` and after it \`${last}\`, each once`)
     }
   }
 
