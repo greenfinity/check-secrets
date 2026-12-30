@@ -61,10 +61,23 @@ let gitOutput = (repository, args) => {
   result.stdout->String.trim
 }
 
-let git = (repository, args) =>
-  repository
-  ->gitOutput(["-c", "user.name=Test", "-c", "user.email=test@example.invalid"]->Array.concat(args))
-  ->ignore
+// The name and the address of the tests' commits. A git command that needs them and gets
+// none makes them up from the system's user and host name, which it can on one system and
+// cannot on another, where it ends before it does anything.
+let identity = ["-c", "user.name=Test", "-c", "user.email=test@example.invalid"]
+
+let git = (repository, args) => repository->gitOutput(identity->Array.concat(args))->ignore
+
+// A git command that must stop with this status, as a merge does at a conflict, with 1:
+// ending with another one, it has not made what the test is about.
+let gitStopping = (repository, args, ~status) => {
+  let result = repository->run("git", identity->Array.concat(args))
+  if result.status != Some(status) {
+    let command = args->Array.join(" ")
+    let said = result.stdout ++ result.stderr
+    JsError.throwWithMessage(`git ${command} did not stop with ${status->Int.toString}: ${said}`)
+  }
+}
 
 // A file of the repository, in whatever folder of it: the folders on the way are made.
 let write = (repository, name, text) => {

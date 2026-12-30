@@ -946,7 +946,7 @@ let shown = (repository, args, text) => {
       repository->git(["mv", "base.txt", "ours.txt"])
       repository->git(["commit", "-q", "-m", "another name"])
       // The merge stops: the file has two names.
-      repository->run("git", ["merge", "side"])->ignore
+      repository->gitStopping(["merge", "side"], ~status=1)
       repository->write(`${secret}.txt`, `one\n${second}\n`)
       repository
       ->shown(["--tree"], secret)
