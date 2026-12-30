@@ -4,6 +4,10 @@
 //   check-secrets --tree          every tracked file as it is on disk, and the staged changes
 //   check-secrets --commits A..B  the changes and messages of these commits, e.g. main..HEAD
 //
+// (`check-secrets install-hooks` is another command behind the same name: it writes the
+// hook files of a project, which run the check before a commit and a push. `main` hands
+// it on to CheckSecrets_InstallHooks; nothing else here is about it.)
+//
 // Which env files hold the secrets, and how much of each, is the rule of one module,
 // CheckSecrets_Files, and is said there only: those of the worktree, in whatever folder,
 // for what is not committed on purpose. CheckSecrets_Listing asks git for them and reads
@@ -249,23 +253,53 @@ let endAs = status => {
   ->ignore
 }
 
-// Prints the answer, then the lines that tell a "yes", and gives the status the process
-// ends with: that of the answer, whatever became of those lines, as long as the process
-// is not ended from outside. git runs with the environment of the process.
-let main = async (~cwd, ~arguments) => {
-  let (answer, tell) = await answered(~cwd, ~arguments, ~environment=None)
-  switch answer {
-  | Yes(_) => endAs(answer->status)
-  | No(_) | NothingLookedFor(_) | CouldNotLook(_) | Usage => ()
-  }
-  answer->print
-  try {
-    switch await tell() {
-    | [] => ()
-    | told => Console.log(told->Array.join("\n"))
+%%private(
+  // Prints the answer, then the lines that tell a "yes", and gives the status of the
+  // answer, whatever became of those lines.
+  let check = async (~cwd, ~arguments) => {
+    let (answer, tell) = await answered(~cwd, ~arguments, ~environment=None)
+    switch answer {
+    | Yes(_) => endAs(answer->status)
+    | No(_) | NothingLookedFor(_) | CouldNotLook(_) | Usage => ()
     }
-  } catch {
-  | _ => ()
+    answer->print
+    try {
+      switch await tell() {
+      | [] => ()
+      | told => Console.log(told->Array.join("\n"))
+      }
+    } catch {
+    | _ => ()
+    }
+    answer->status
   }
-  answer->status
-}
+
+  // check-secrets install-hooks: another command behind the same name
+  // (CheckSecrets_InstallHooks). It prints its lines, one for each hook file, and gives
+  // a status the command knows: that of a "no", which the command exits with 0 for, when
+  // the hooks are in place; that of a "yes", exit 1, when one is not; and 2 when nothing
+  // was done, with the reason or the usage on the standard error.
+  let installHooks = (~cwd, ~arguments) => {
+    let (outcome, lines) = CheckSecrets_InstallHooks.run(~cwd, ~arguments, ~environment=None)
+    lines->Array.forEach(line => Console.log(line))
+    switch outcome {
+    | InPlace => no
+    | NotInPlace => yes
+    | CouldNot(reason) =>
+      Console.error(reason->CheckSecrets_InstallHooks.said)
+      2
+    | Usage =>
+      Console.error(CheckSecrets_Arguments.usage)
+      2
+    }
+  }
+)
+
+// Does what the arguments ask for and gives the status the process ends with. Of the
+// check: that of the answer, whatever became of the lines that tell a "yes", as long as
+// the process is not ended from outside. git runs with the environment of the process.
+let main = async (~cwd, ~arguments) =>
+  switch arguments->Array.get(0) {
+  | Some("install-hooks") => installHooks(~cwd, ~arguments=arguments->Array.slice(~start=1))
+  | _ => await check(~cwd, ~arguments)
+  }

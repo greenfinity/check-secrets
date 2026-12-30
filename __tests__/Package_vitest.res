@@ -58,14 +58,22 @@ let ignored = paths => {
 
 let command = "bin/check-secrets.mjs"
 
+// The command for git hooks, a script of bash.
+let hookCommand = "bin/check-secrets-hook"
+
 "the package"->describe(() => {
-  // A bin that is one path is named after the package, without its scope: yarn writes
-  // the entry so when the two names are the same.
-  "provides an executable, named check-secrets after the package"->test(() => {
+  "provides two executables: check-secrets, and check-secrets-hook for git hooks"->test(() => {
     (manifest->Dict.get("bin"), manifest->Dict.get("name"))
     ->expect
     ->toEqual((
-      Some(JSON.Encode.string(`./${command}`)),
+      Some(
+        JSON.Encode.object(
+          Dict.fromArray([
+            ("check-secrets", JSON.Encode.string(`./${command}`)),
+            ("check-secrets-hook", JSON.Encode.string(`./${hookCommand}`)),
+          ]),
+        ),
+      ),
       Some(JSON.Encode.string("@greenfinity/check-secrets")),
     ))
   })
@@ -76,6 +84,19 @@ let command = "bin/check-secrets.mjs"
     )
     ->expect
     ->toEqual((true, true))
+  })
+  "the one for git hooks starts a script of bash, and is executable"->test(() => {
+    (
+      `${root}/${hookCommand}`->read->String.startsWith("#!/usr/bin/env bash\n"),
+      NodeJs.Fs.lstatSync(#String(`${root}/${hookCommand}`)).mode->Int.bitwiseAnd(0o111) != 0,
+    )
+    ->expect
+    ->toEqual((true, true))
+  })
+  // The hook files look for it under this name, where a package manager links the
+  // commands of a package.
+  "the installer looks for the one for git hooks under the name the package gives it"->test(() => {
+    CheckSecrets_InstallHooks.command->expect->toBe("node_modules/.bin/check-secrets-hook")
   })
   // The command has to load where the check cannot, to say that it could not look.
   "whose file imports modules of Node only"->test(() => {
@@ -173,8 +194,8 @@ let command = "bin/check-secrets.mjs"
     let compiled = "__tests__"->named(".res.mjs")->Array.map(name => `__tests__/${name}.res.mjs`)
     compiled->ignored->expect->toEqual(compiled)
   })
-  "not the command, which is written by hand"->test(() => {
-    [command]->ignored->expect->toEqual([])
+  "not the two commands, which are written by hand"->test(() => {
+    [command, hookCommand]->ignored->expect->toEqual([])
   })
   "the env files the check reads"->test(() => {
     let files = [".env", ".env.development", ".env.local", ".env.test.local"]
@@ -182,6 +203,26 @@ let command = "bin/check-secrets.mjs"
   })
   "not .env.example"->test(() => {
     [".env.example"]->ignored->expect->toEqual([])
+  })
+})
+
+// The two hook files of the README are there to be copied: they are the installer's own.
+"the README"->describe(() => {
+  "shows the two hook files as the installer makes them"->test(() => {
+    let readme = `${root}/README.md`->read
+    CheckSecrets_HookFiles.hooks
+    ->Array.map(
+      hook =>
+        readme->String.includes(
+          "```sh\n" ++
+          CheckSecrets_HookFiles.whole(
+            hook,
+            {folder: "", node: "", install: "npm install"},
+          ) ++ "```\n",
+        ),
+    )
+    ->expect
+    ->toEqual([true, true])
   })
 })
 

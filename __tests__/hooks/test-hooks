@@ -1,0 +1,1537 @@
+#!/usr/bin/env bash
+# The test of the command for git hooks, bin/check-secrets-hook, and of the
+# hook files that `check-secrets install-hooks` writes to run it: a commit and
+# a push made through them, with git.
+#
+#   __tests__/hooks/test-hooks     (from anywhere, after `yarn build`)
+#
+# `yarn test` runs it, once with each bash the system has
+# (__tests__/CheckSecrets_Hooks_vitest.res).
+#
+# Each case builds a temporary git repository of a project whose package.json
+# is in a folder below the top, web/ (the project of the last cases has it at
+# the top), with an env file that git ignores and a bare repository beside it
+# as its remote. The hook files are written there by the installer, as in a
+# project, and the commands are linked into the project's node_modules as a
+# package manager links them; then the cases commit and push through the
+# hooks. The env files are made up here and hold made-up values; no env file
+# of this repository is read, and nothing of it is changed. The repositories
+# use no global or system git configuration and are removed afterwards.
+#
+# The project's pre-commit hook has a step of its own before the one of
+# check-secrets: a stand-in that does nothing, or what a case says.
+set -uo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+script="${root}/bin/check-secrets-hook"
+tool="${root}/bin/check-secrets.mjs"
+[ -f "${root}/src/CheckSecrets_Main.res.mjs" ] || {
+  echo "test-hooks: the package is not built (there is no compiled check in ${root}/src): run \`yarn build\` first" >&2
+  exit 2
+}
+command -v node > /dev/null 2>&1 || {
+  echo "test-hooks: node is not on the PATH: run \`nvm use\` first" >&2
+  exit 2
+}
+
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_TRACE
+
+work="$(mktemp -d "${TMPDIR:-/tmp}/check-secrets-test-hooks.XXXXXX")" || exit 2
+work="$(cd "${work}" && pwd -P)"
+[ -n "${work}" ] && [ -d "${work}" ] || {
+  echo "test-hooks: no temporary folder (${TMPDIR:-/tmp})" >&2
+  exit 2
+}
+trap 'rm -rf "${work}"' EXIT
+
+passed=0
+failed=0
+ok() {
+  passed=$((passed + 1))
+  echo "ok    $1"
+}
+no() {
+  failed=$((failed + 1))
+  echo "FAIL  $1"
+  if [ -n "${2:-}" ]; then echo "$2" | sed 's/^/        /'; fi
+}
+is() { # is <name> <expected> <actual>
+  if [ "$2" = "$3" ]; then ok "$1"; else no "$1" "expected: $2
+actual:   $3"; fi
+}
+has() { # has <name> <text> <part>
+  case "$2" in
+    *"$3"*) ok "$1" ;;
+    *) no "$1" "expected to contain: $3
+actual: $2" ;;
+  esac
+}
+lacks() { # lacks <name> <text> <part>
+  case "$2" in
+    *"$3"*) no "$1" "expected not to contain: $3
+actual: $2" ;;
+    *) ok "$1" ;;
+  esac
+}
+
+# The made-up values of the made-up env files: `value` is in an env file git
+# ignores; `setting` is in one that is committed on purpose.
+value='made-up-0123456789-nobody-s-key'
+worktree_value='made-up-5550001234-of-a-worktree'
+setting='made-up-public-setting-9876543210'
+env_file=web/packages/demo/.env.local
+
+repo=""
+out=""
+status=0
+tab="$(printf '\t')"
+# git's name for "no commit": a ref that is new on the remote, or deleted.
+zero=0000000000000000000000000000000000000000
+
+# install <checkout>: the two commands of the package, as a package manager
+# links them into the project's node_modules.
+install() {
+  rm -rf "$1/web/node_modules"
+  mkdir -p "$1/web/node_modules/.bin"
+  ln -s "${tool}" "$1/web/node_modules/.bin/check-secrets"
+  ln -s "${script}" "$1/web/node_modules/.bin/check-secrets-hook"
+}
+# stand_in <checkout> <javascript>: a check-secrets that is this text, beside
+# the real command for hooks.
+stand_in() {
+  rm -rf "$1/web/node_modules"
+  mkdir -p "$1/web/node_modules/.bin"
+  printf '%s\n' "$2" > "$1/web/node_modules/.bin/check-secrets"
+  ln -s "${script}" "$1/web/node_modules/.bin/check-secrets-hook"
+}
+# step_before <text>: the project's own step of pre-commit, a shell text.
+step_before() {
+  printf '#!/usr/bin/env bash\n%s\n' "$1" > "${repo}/web/tools/a-step"
+  chmod +x "${repo}/web/tools/a-step"
+}
+# install_hooks <checkout>: the installer, run in the folder of the project's
+# package.json; what it printed in $installed.
+installed=""
+install_hooks() {
+  installed="$(cd "$1/web" && node "${tool}" install-hooks 2>&1)" || {
+    echo "test-hooks: install-hooks failed in $1/web:" >&2
+    echo "${installed}" >&2
+    exit 2
+  }
+}
+
+# new_repo <name>: a repository with one commit on main; the project's own
+# pre-commit hook, the frame with one step, and no pre-push hook, both then
+# written by the installer; the commands installed; an env file that git
+# ignores; and an empty bare repository as its remote, origin.
+new_repo() {
+  repo="${work}/$1"
+  mkdir -p "${repo}/web/tools" "${repo}/web/.githooks" "${repo}/web/packages/demo" "${repo}/docs"
+  printf '%s\n' '#!/usr/bin/env bash' '' 'status=0' 'repo_root="$(git rev-parse --show-toplevel)"' '' \
+    '# >>> a step of the project >>>' '"${repo_root}/web/tools/a-step" || status=1' '# <<< a step of the project <<<' '' \
+    'exit "${status}"' > "${repo}/web/.githooks/pre-commit"
+  chmod +x "${repo}/web/.githooks/pre-commit"
+  step_before 'exit 0'
+  # What the installer reads the project's values from: node by an .nvmrc,
+  # the packages by yarn.
+  printf '22\n' > "${repo}/web/.nvmrc"
+  : > "${repo}/web/yarn.lock"
+  install "${repo}"
+  printf 'node_modules\n.env*.local\n' > "${repo}/.gitignore"
+  printf '# demo\n' > "${repo}/README.md"
+  printf '# setup\n' > "${repo}/docs/setup.md"
+  printf '# made up for the test\nMADE_UP_API_KEY=%s\nPORT=3000\n' "${value}" > "${repo}/${env_file}"
+  cd "${repo}" || exit 2
+  git init -q -b main .
+  git config user.email test@example.com
+  git config user.name Test
+  git config commit.gpgsign false
+  git config core.hooksPath web/.githooks
+  install_hooks "${repo}"
+  git add -A
+  git -c core.hooksPath=/dev/null commit -q -m "the base" || exit 2
+  git init -q --bare "${repo}.git"
+  git remote add origin "${repo}.git"
+}
+
+# run <command>...: its output (both streams) in $out, its exit status in $status.
+run() {
+  out="$("$@" 2>&1)"
+  status=$?
+}
+# git without the hooks: how the cases make what a hook is then asked about.
+unhooked() { git -c core.hooksPath=/dev/null "$@"; }
+# change <file> <message>: a commit that adds a harmless line to the file.
+change() {
+  printf 'a line of %s\n' "$2" >> "$1"
+  git add "$1"
+  unhooked commit -q -m "$2" || exit 2
+}
+# leak <file> <message>: a commit that puts the value into the file.
+leak() {
+  printf 'key: %s\n' "${value}" >> "$1"
+  git add "$1"
+  unhooked commit -q -m "$2" || exit 2
+}
+head_of() { git rev-parse "${1:-HEAD}"; }
+# on_remote <ref>: the name the ref has on the remote, or nothing.
+on_remote() { git ls-remote "${repo}.git" "$1" | cut -f 1; }
+
+# --- pre-commit, in the main checkout -----------------------------------------
+
+new_repo commit
+
+# What the installer did in new_repo: the project's pre-commit hook had the
+# frame and a step of its own, and there was no pre-push hook.
+is "install-hooks: a line for each hook file, the block put into the file that was there and the other file made" "web/.githooks/pre-commit: updated: the block is put before the last line
+web/.githooks/pre-push: created" "${installed}"
+has "install-hooks, a file that was there: the project's own step is still in it" "$(cat web/.githooks/pre-commit)" '# >>> a step of the project >>>
+"${repo_root}/web/tools/a-step" || status=1
+# <<< a step of the project <<<
+
+# >>> check-secrets >>>'
+has "install-hooks: the project's values are in the block" "$(cat web/.githooks/pre-push)" "check_secrets_folder='web'
+check_secrets_node='nvm use'
+check_secrets_install='yarn install'"
+before="$(cat web/.githooks/pre-commit web/.githooks/pre-push)"
+install_hooks "${repo}"
+is "install-hooks, a second run: unchanged" "web/.githooks/pre-commit: unchanged
+web/.githooks/pre-push: unchanged" "${installed}"
+is "install-hooks, a second run: the files are as they were" "${before}" "$(cat web/.githooks/pre-commit web/.githooks/pre-push)"
+run bash -c 'cd web && node "$1" install-hooks --check' bash "${tool}"
+is "install-hooks --check, after the install: 0" 0 "${status}"
+is "install-hooks --check, after the install: says so of each file" "web/.githooks/pre-commit: the block is the one of this version
+web/.githooks/pre-push: the block is the one of this version" "${out}"
+
+printf 'more\n' >> README.md
+git add README.md
+run git commit -m "a clean commit"
+is "commit, clean: it succeeds" 0 "${status}"
+has "commit, clean: check-secrets looked, and says which env file it read" "${out}" "no: no value of ${env_file} is in the staged changes"
+is "commit, clean: the commit is made" "a clean commit" "$(git log -1 --format=%s)"
+
+before="$(head_of)"
+printf 'key: %s\n' "${value}" >> docs/setup.md
+git add docs/setup.md
+run git commit -m "a value of the env file"
+is "commit with a value: refused" 1 "${status}"
+has "commit with a value: the answer of check-secrets" "${out}" "yes: a value of ${env_file} is in the staged changes"
+has "commit with a value: which variable, and where" "${out}" "the value of MADE_UP_API_KEY in ${env_file}:
+    staged: docs/setup.md, line 2"
+lacks "commit with a value: the value is not shown" "${out}" "${value}"
+has "commit with a value: do not commit, take it out" "${out}" "Do not commit it, and do not push it. Take the value out of the staged changes, then commit again."
+has "commit with a value: what an agent does" "${out}" "An agent stops here and reports what the first line above says. It never uses --no-verify."
+has "commit with a value: when a person uses --no-verify, the two cases of the README" "${out}" "A person uses \`git commit --no-verify\` for this only on purpose, in two cases: the commit adds an env file that is meant to be committed, or changes a value of one; or it takes out a value that is pushed already"
+is "commit with a value: no commit" "${before}" "$(head_of)"
+
+printf '# setup\n' > docs/setup.md
+git add docs/setup.md
+printf 'again\n' >> README.md
+git add README.md
+run git commit -m "the value taken out"
+is "commit, the value taken out of the staged changes: it succeeds" 0 "${status}"
+
+# What is not staged is not asked about: the working tree may hold the value.
+printf 'key: %s\n' "${value}" >> docs/setup.md
+printf 'once more\n' >> README.md
+git add README.md
+run git commit -m "the value only in the working tree"
+is "commit, the value in the working tree but not staged: it succeeds" 0 "${status}"
+git checkout -q -- docs/setup.md
+
+# From a directory below the root; `git commit -a`; `git commit <path>`,
+# for which git gives the hook an index of its own.
+before="$(head_of)"
+printf 'key: %s\n' "${value}" >> docs/setup.md
+cd docs || exit 2
+run git commit -a -m "commit -a from a directory below"
+cd "${repo}" || exit 2
+is "commit -a from a directory below the root, with a value: refused" 1 "${status}"
+has "commit -a from a directory below the root: the answer" "${out}" "staged: docs/setup.md, line 2"
+run git commit -m "commit by path" -- docs/setup.md
+is "commit by path, with a value: refused" 1 "${status}"
+has "commit by path, with a value: the answer" "${out}" "staged: docs/setup.md, line 2"
+is "commit -a and by path: no commit" "${before}" "$(head_of)"
+git checkout -q -- docs/setup.md
+
+# The env file itself, staged against the rule that ignores it.
+git add -f "${env_file}"
+run git commit -m "the env file itself"
+is "commit of the ignored env file itself: refused" 1 "${status}"
+has "commit of the ignored env file itself: the answer" "${out}" "yes: a value of ${env_file} is in the staged changes"
+lacks "commit of the ignored env file itself: the value is not shown" "${out}" "${value}"
+git rm -q --cached "${env_file}"
+
+# The order of the steps: a step before this one that writes the index (a
+# formatter) is checked with it. Here the stand-in of the project's step
+# stages the value; a check that ran before it would let the commit through.
+before="$(head_of)"
+step_before "printf 'key: %s\\n' '${value}' > docs/formatted.md
+git add docs/formatted.md"
+printf 'again and again\n' >> README.md
+git add README.md
+run git commit -m "the step before writes the index"
+is "commit, the value staged by the step before: refused" 1 "${status}"
+has "commit, the value staged by the step before: found in the index as the commit would take it" "${out}" "staged: docs/formatted.md, line 1"
+is "commit, the value staged by the step before: no commit" "${before}" "$(head_of)"
+git rm -q -f --cached docs/formatted.md
+rm docs/formatted.md
+
+# A step that refuses does not hide the next one: one attempt shows both.
+step_before "echo 'the step before refuses' >&2
+exit 1"
+printf 'key: %s\n' "${value}" >> docs/setup.md
+git add docs/setup.md
+run git commit -m "both steps refuse"
+is "commit, both steps refuse: refused" 1 "${status}"
+has "commit, both steps refuse: the word of the step before" "${out}" "the step before refuses"
+has "commit, both steps refuse: and the answer of check-secrets" "${out}" "yes: a value of ${env_file} is in the staged changes"
+git checkout -q HEAD -- docs/setup.md
+run git commit -m "only the step before refuses"
+is "commit, only the step before refuses: refused" 1 "${status}"
+has "commit, only the step before refuses: check-secrets ran all the same" "${out}" "no: no value of ${env_file} is in the staged changes"
+step_before 'exit 0'
+git commit -q -m "the README" > /dev/null 2>&1 || exit 2
+
+# An env file that is committed on purpose (no rule ignores it): the commit
+# that brings it in is the one a person makes with --no-verify. After it
+# the file's values are the committed ones: the next commit and the push
+# pass by themselves.
+printf 'PUBLIC_SETTING=%s\n' "${setting}" > web/packages/demo/.env.development
+git add web/packages/demo/.env.development
+run git commit -m "an env file committed on purpose"
+is "commit that adds an env file on purpose: refused" 1 "${status}"
+has "commit that adds an env file on purpose: the answer names the file" "${out}" "yes: a value of web/packages/demo/.env.development"
+run git commit --no-verify -m "an env file committed on purpose"
+is "commit that adds an env file on purpose, with --no-verify: made" 0 "${status}"
+printf 'the setting is %s\n' "${setting}" >> docs/setup.md
+git add docs/setup.md
+run git commit -m "a committed value, used in a document"
+is "commit after it, with the committed value in another file: it succeeds" 0 "${status}"
+run git push origin main
+is "push of the commit that added the env file on purpose: it succeeds without --no-verify" 0 "${status}"
+is "push of the commit that added the env file on purpose: pushed" "$(head_of)" "$(on_remote refs/heads/main)"
+
+# A value of the ignored env file written into the committed one: the
+# commit step stops it. (Once such a commit is made past the hook, the push
+# step does not find it: the README, "Hooks", what the hooks do not see.)
+before="$(head_of)"
+printf 'PUBLIC_SETTING=%s\nAPI_KEY=%s\n' "${setting}" "${value}" > web/packages/demo/.env.development
+git add web/packages/demo/.env.development
+run git commit -m "a value of the ignored env file in the committed one"
+is "commit that writes an ignored env file's value into a committed env file: refused" 1 "${status}"
+is "commit that writes an ignored env file's value into a committed env file: no commit" "${before}" "$(head_of)"
+git checkout -q HEAD -- web/packages/demo/.env.development
+
+# --- pre-commit, in a linked worktree -----------------------------------------
+
+# The worktree has no node_modules and no env file: the check is the main
+# worktree's copy, and the values are those of the main worktree's env file.
+git worktree add -q "${work}/commit-linked" -b linked
+cd "${work}/commit-linked" || exit 2
+printf 'more\n' >> README.md
+git add README.md
+run git commit -m "clean, in a linked worktree"
+is "linked worktree, clean: the commit succeeds" 0 "${status}"
+has "linked worktree without an install: says whose check-secrets it runs" "${out}" "this worktree has no check-secrets installed: using the one of the main worktree (${repo}/web/node_modules)"
+has "linked worktree, clean: the env file read is the main worktree's" "${out}" "no: no value of ${env_file} of the main worktree (${repo}) is in the staged changes"
+
+before="$(head_of)"
+printf 'key: %s\n' "${value}" >> docs/setup.md
+git add docs/setup.md
+run git commit -m "a value of the main worktree's env file"
+is "linked worktree, a value of the main worktree's env file: refused" 1 "${status}"
+has "linked worktree, a value: the answer" "${out}" "yes: a value of ${env_file} of the main worktree (${repo}) is in the staged changes"
+lacks "linked worktree, a value: the value is not shown" "${out}" "${value}"
+has "linked worktree, a value: what an agent does" "${out}" "It never uses --no-verify."
+is "linked worktree, a value: no commit" "${before}" "$(head_of)"
+
+# With an install of its own, the worktree's copy is the one that runs.
+install "${work}/commit-linked"
+run git commit -m "a value, the worktree's own check-secrets"
+is "linked worktree with its own install, a value: refused" 1 "${status}"
+lacks "linked worktree with its own install: the main worktree's copy is not used" "${out}" "using the one of the main worktree"
+is "linked worktree with its own install: no commit" "${before}" "$(head_of)"
+git checkout -q HEAD -- docs/setup.md
+
+# An env file of the linked worktree itself is read too.
+mkdir -p web/packages/demo
+printf 'OWN_KEY=%s\n' "${worktree_value}" > web/packages/demo/.env.test.local
+printf 'key: %s\n' "${worktree_value}" >> README.md
+git add README.md
+run git commit -m "a value of the worktree's own env file"
+is "linked worktree, a value of its own env file: refused" 1 "${status}"
+has "linked worktree, a value of its own env file: both env files are read" "${out}" "yes: a value of web/packages/demo/.env.test.local of this worktree and ${env_file} of the main worktree (${repo}) is in the staged changes"
+has "linked worktree, a value of its own env file: the answer names it" "${out}" "the value of OWN_KEY in web/packages/demo/.env.test.local"
+git checkout -q HEAD -- README.md
+rm web/packages/demo/.env.test.local
+
+# --- no check-secrets, no node, no answer: the commit is refused --------------
+
+# Neither the worktree nor the main worktree has it: the block of the hook
+# file says so, in the words of the command it did not find.
+rm -rf web/node_modules "${repo}/web/node_modules"
+before="$(head_of)"
+printf 'harmless\n' >> README.md
+git add README.md
+run git commit -m "clean, check-secrets nowhere"
+is "linked worktree, check-secrets in neither place: a clean commit is refused" 1 "${status}"
+has "linked worktree, check-secrets in neither place: says where it looked" "${out}" "check-secrets is not installed: there is no node_modules/.bin/check-secrets-hook in ${work}/commit-linked/web, nor in ${repo}/web (the main worktree)"
+has "linked worktree, check-secrets in neither place: says what to run" "${out}" "Run \`nvm use && yarn install\` in web/."
+has "linked worktree, check-secrets in neither place: the commit did not go through unchecked" "${out}" "the commit is refused: check-secrets did not answer (the reason is above). A commit goes through only when the check ran and said \"no\".
+  - Where the reason says what to run (\`nvm use\`, \`yarn install\` in web/), run it and try again.
+  - Otherwise an agent stops and reports the reason. It does not use --no-verify here either."
+is "linked worktree, check-secrets in neither place: no commit" "${before}" "$(head_of)"
+git reset -q
+git checkout -q -- README.md
+
+cd "${repo}" || exit 2
+before="$(head_of)"
+printf 'harmless\n' >> README.md
+git add README.md
+run git commit -m "clean, no check-secrets"
+is "main checkout without check-secrets: a clean commit is refused" 1 "${status}"
+has "main checkout without check-secrets: says so" "${out}" "check-secrets is not installed: there is no node_modules/.bin/check-secrets-hook in ${repo}/web. Run \`nvm use && yarn install\` in web/."
+has "main checkout without check-secrets: the commit did not go through unchecked" "${out}" "the commit is refused: check-secrets did not answer"
+has "main checkout without check-secrets: an agent does not use --no-verify" "${out}" "It does not use --no-verify here either."
+is "main checkout without check-secrets: no commit" "${before}" "$(head_of)"
+
+# A link that leads nowhere is no install.
+mkdir -p web/node_modules/.bin
+ln -s "${work}/nowhere/check-secrets-hook" web/node_modules/.bin/check-secrets-hook
+run git commit -m "clean, a link to nowhere"
+is "check-secrets a link that leads nowhere: refused" 1 "${status}"
+has "check-secrets a link that leads nowhere: says so" "${out}" "check-secrets is not installed"
+
+# An install that is not whole: the command for hooks is there, and the
+# check beside it is not, or is a link that leads nowhere. The command says
+# so, and refuses in the same words as the block.
+rm -rf web/node_modules
+mkdir -p web/node_modules/.bin
+ln -s "${script}" web/node_modules/.bin/check-secrets-hook
+run git commit -m "clean, the check is not beside the command"
+is "the command without the check beside it: refused" 1 "${status}"
+has "the command without the check beside it: says so, and what to run" "${out}" "check-secrets-hook: check-secrets is not installed: there is no check-secrets beside ${repo}/web/node_modules/.bin/check-secrets-hook (an install that is not whole). Run \`nvm use && yarn install\` in web/."
+has "the command without the check beside it: refused in the words of the block" "${out}" "the commit is refused: check-secrets did not answer (the reason is above). A commit goes through only when the check ran and said \"no\".
+  - Where the reason says what to run (\`nvm use\`, \`yarn install\` in web/), run it and try again.
+  - Otherwise an agent stops and reports the reason. It does not use --no-verify here either."
+ln -s "${work}/nowhere/check-secrets.mjs" web/node_modules/.bin/check-secrets
+run git commit -m "clean, the check is a link to nowhere"
+is "the command with a check that is a link to nowhere: refused" 1 "${status}"
+has "the command with a check that is a link to nowhere: says so" "${out}" "check-secrets is not installed: there is no check-secrets beside"
+is "an install that is not whole: no commit" "${before}" "$(head_of)"
+
+# The check ends with 2: it could not look.
+stand_in "${repo}" 'console.error("check-secrets: could not look: made up for the test"); process.exitCode = 2;'
+run git commit -m "clean, the check could not look"
+is "check-secrets ends with 2: refused" 1 "${status}"
+has "check-secrets ends with 2: its reason is shown" "${out}" "check-secrets: could not look: made up for the test"
+has "check-secrets ends with 2: says that it is refused" "${out}" "the commit is refused: check-secrets did not answer"
+is "check-secrets ends with 2: no commit" "${before}" "$(head_of)"
+
+# It ends with 1 and says no "yes": a check that fell over, not an answer.
+stand_in "${repo}" 'console.log("something else"); process.exitCode = 1;'
+run git commit -m "clean, the check fell over"
+is "check-secrets ends with 1 without a yes: refused" 1 "${status}"
+has "check-secrets ends with 1 without a yes: taken for no answer" "${out}" "check-secrets ended with 1 and without a \"yes\""
+lacks "check-secrets ends with 1 without a yes: not told as a value found" "${out}" "a value of an env file that git ignores is in the staged changes"
+
+# It ends with 0 and says no "no": an empty file in the place of the command
+# does that. Not an answer either.
+stand_in "${repo}" ''
+run git commit -m "clean, the check is an empty file"
+is "check-secrets ends with 0 without a no: refused" 1 "${status}"
+has "check-secrets ends with 0 without a no: taken for no answer" "${out}" "check-secrets ended with 0 and without a \"no\": it did not look, which is no answer"
+stand_in "${repo}" 'console.log("all is well");'
+run git commit -m "clean, the check says something else"
+is "check-secrets ends with 0 and another line: refused" 1 "${status}"
+is "check-secrets ends with 0 without a no: no commit" "${before}" "$(head_of)"
+
+# Any other status, and a signal.
+stand_in "${repo}" 'process.exitCode = 3;'
+run git commit -m "clean, an unknown status"
+is "check-secrets ends with 3: refused" 1 "${status}"
+has "check-secrets ends with 3: says so" "${out}" "check-secrets ended with 3, which is no answer"
+stand_in "${repo}" 'process.kill(process.pid, "SIGKILL");'
+run git commit -m "clean, the check is killed"
+is "check-secrets killed: refused" 1 "${status}"
+has "check-secrets killed: says so" "${out}" "check-secrets ended with 137, which is no answer"
+is "check-secrets without an answer: no commit" "${before}" "$(head_of)"
+
+# node older than check-secrets needs, and no node at all. The PATH holds
+# what git and the hook need until then, each as a wrapper of the real
+# command.
+install "${repo}"
+mkdir "${work}/tools" "${work}/old-node"
+for name in bash git dirname basename cat sed grep; do
+  printf '#!/bin/sh\nexec "%s" "$@"\n' "$(command -v "${name}")" > "${work}/tools/${name}"
+  chmod +x "${work}/tools/${name}"
+done
+printf '#!/bin/sh\necho 18\n' > "${work}/old-node/node"
+chmod +x "${work}/old-node/node"
+run env -u BASH_ENV PATH="${work}/old-node:${work}/tools" git commit -m "clean, an old node"
+is "node older than 22: refused" 1 "${status}"
+has "node older than 22: says so, and what to run" "${out}" "node is version 18 (${work}/old-node/node), and check-secrets needs 22 or later. Run \`nvm use\` in web/ first."
+run env -u BASH_ENV PATH="${work}/tools" git commit -m "clean, no node"
+is "no node on the PATH: refused" 1 "${status}"
+has "no node on the PATH: says so, and what to run" "${out}" "node is not on the PATH, so check-secrets cannot run. Run \`nvm use\` in web/ first."
+is "node old or missing: no commit" "${before}" "$(head_of)"
+
+# With all of it back, the same commit goes through.
+run git commit -m "clean, everything in place again"
+is "with check-secrets and node back: the commit succeeds" 0 "${status}"
+
+# The real check's own "could not look": in a linked worktree of a
+# repository whose main worktree git cannot name (--separate-git-dir), it
+# cannot find the env files, and says so.
+mkdir -p "${work}/separate/web"
+cd "${work}/separate" || exit 2
+git init -q -b main --separate-git-dir "${work}/separate.git" .
+git config user.email test@example.com
+git config user.name Test
+git config commit.gpgsign false
+git config core.hooksPath web/.githooks
+printf '22\n' > web/.nvmrc
+: > web/yarn.lock
+install "${work}/separate"
+install_hooks "${work}/separate"
+rm -rf web/node_modules
+printf 'node_modules\n.env*.local\n' > .gitignore
+git add -A
+git -c core.hooksPath=/dev/null commit -q -m "the base" || exit 2
+git worktree add -q "${work}/separate-linked" -b linked
+cd "${work}/separate-linked" || exit 2
+install "${work}/separate-linked"
+before="$(head_of)"
+printf 'harmless\n' > note.md
+git add note.md
+run git commit -m "clean, the main worktree is not found"
+is "the check's own could not look: the commit is refused" 1 "${status}"
+has "the check's own could not look: its reason is shown" "${out}" "check-secrets: could not look:"
+has "the check's own could not look: says that it is refused" "${out}" "the commit is refused: check-secrets did not answer"
+is "the check's own could not look: no commit" "${before}" "$(head_of)"
+
+# --- pre-push: a new branch, an existing branch --------------------------------
+
+new_repo push
+
+# The first push to a remote that has nothing: the whole history is what is
+# published, and all of it is checked.
+change README.md "main, second"
+run git push origin main
+is "first push to an empty remote: it succeeds" 0 "${status}"
+has "first push to an empty remote: every commit is checked" "${out}" "refs/heads/main to refs/heads/main: 2 commit(s) that origin does not have"
+has "first push to an empty remote: check-secrets looked" "${out}" "no: no value of ${env_file} is in the 2 commits of"
+is "first push to an empty remote: pushed" "$(head_of)" "$(on_remote refs/heads/main)"
+
+# A new branch: its own commits, not the history it was made from.
+git checkout -q -b feature
+change docs/setup.md "feature, first"
+change docs/setup.md "feature, second"
+run git push origin feature
+is "new branch, clean: the push succeeds" 0 "${status}"
+has "new branch, clean: only the branch's own commits are checked" "${out}" "refs/heads/feature to refs/heads/feature: 2 commit(s) that origin does not have"
+has "new branch, clean: as one range, from main" "${out}" "is in the 2 commits of $(head_of main)..$(head_of feature)"
+is "new branch, clean: pushed" "$(head_of)" "$(on_remote refs/heads/feature)"
+
+git checkout -q -b leaking main
+change README.md "leaking, first"
+leak docs/setup.md "leaking, the value"
+change README.md "leaking, third"
+run git push origin leaking
+is "new branch with a value in a commit: refused" 1 "${status}"
+has "new branch with a value: the answer of check-secrets" "${out}" "yes: a value of ${env_file} is in the 3 commits of"
+has "new branch with a value: which variable, and the commit" "${out}" "the value of MADE_UP_API_KEY in ${env_file}:
+    commit $(git rev-parse --short HEAD~1): docs/setup.md, line 2"
+lacks "new branch with a value: the value is not shown" "${out}" "${value}"
+has "new branch with a value: do not push, rewrite the commit" "${out}" "Do not push. A further commit that takes the value out does not help"
+has "new branch with a value: what an agent does" "${out}" "An agent stops here and reports what the \"yes\" line above says. It never uses --no-verify."
+is "new branch with a value: nothing pushed" "" "$(on_remote refs/heads/leaking)"
+
+# A later commit that takes the value out changes nothing: it is in the
+# commits that would be pushed.
+printf '# setup\n' > docs/setup.md
+git add docs/setup.md
+unhooked commit -q -m "leaking, the value taken out"
+run git push origin leaking
+is "new branch, the value added and then taken out: refused" 1 "${status}"
+is "new branch, the value added and then taken out: nothing pushed" "" "$(on_remote refs/heads/leaking)"
+
+# The commit rewritten without the value: the push goes through.
+git reset -q --hard main
+change README.md "leaking no more"
+run git push origin leaking
+is "new branch, the commits rewritten without the value: the push succeeds" 0 "${status}"
+is "new branch, the commits rewritten without the value: pushed" "$(head_of)" "$(on_remote refs/heads/leaking)"
+
+# The value in the message of a commit.
+git checkout -q -b message main
+printf 'a line\n' >> README.md
+git add README.md
+unhooked commit -q -m "the key is ${value}"
+run git push origin message
+is "new branch with a value in a commit's message: refused" 1 "${status}"
+has "new branch with a value in a commit's message: says where" "${out}" "its message"
+is "new branch with a value in a commit's message: nothing pushed" "" "$(on_remote refs/heads/message)"
+
+# An existing branch: the commits since what the remote has.
+git checkout -q feature
+change docs/setup.md "feature, third"
+run git push origin feature
+is "existing branch, clean: the push succeeds" 0 "${status}"
+has "existing branch, clean: only the new commit is checked" "${out}" "refs/heads/feature to refs/heads/feature: 1 commit(s) that origin does not have"
+is "existing branch, clean: pushed" "$(head_of)" "$(on_remote refs/heads/feature)"
+
+pushed="$(head_of)"
+leak docs/setup.md "feature, the value"
+run git push origin feature
+is "existing branch with a value in a new commit: refused" 1 "${status}"
+has "existing branch with a value: the answer of check-secrets" "${out}" "yes: a value of ${env_file} is in the 1 commit of ${pushed}..$(head_of)"
+is "existing branch with a value: the remote keeps what it had" "${pushed}" "$(on_remote refs/heads/feature)"
+git reset -q --hard "${pushed}"
+
+# A commit made with --no-verify is read by the push like any other.
+printf 'key: %s\n' "${value}" >> docs/setup.md
+git add docs/setup.md
+git commit -q --no-verify -m "feature, the value past the commit hook"
+run git push origin feature
+is "push of a commit made with --no-verify, with a value: refused" 1 "${status}"
+git reset -q --hard "${pushed}"
+
+# Nothing new: nothing to check.
+run git push origin feature
+is "push of what the remote has: it succeeds" 0 "${status}"
+lacks "push of what the remote has: check-secrets is not asked" "${out}" "commit(s) that origin does not have"
+
+# --- pre-push: several refs, a deleted ref, tags -------------------------------
+
+git branch one main
+git branch two main
+git checkout -q one
+change README.md "one, first"
+git checkout -q two
+change docs/setup.md "two, first"
+change docs/setup.md "two, second"
+run git push origin one two
+is "two new branches in one push, clean: it succeeds" 0 "${status}"
+has "two new branches in one push: the first is checked" "${out}" "refs/heads/one to refs/heads/one: 1 commit(s) that origin does not have"
+has "two new branches in one push: the second is checked" "${out}" "refs/heads/two to refs/heads/two: 2 commit(s) that origin does not have"
+is "two new branches in one push: the first is pushed" "$(head_of one)" "$(on_remote refs/heads/one)"
+is "two new branches in one push: the second is pushed" "$(head_of two)" "$(on_remote refs/heads/two)"
+
+# One ref of several has the value: the push is refused as a whole.
+git checkout -q one
+change README.md "one, second"
+git checkout -q two
+leak docs/setup.md "two, the value"
+git branch three main
+one_before="$(on_remote refs/heads/one)"
+two_before="$(on_remote refs/heads/two)"
+run git push origin one two three
+is "several refs, one with a value: refused" 1 "${status}"
+has "several refs, one with a value: the clean one is checked and answered" "${out}" "refs/heads/one to refs/heads/one: 1 commit(s) that origin does not have"
+has "several refs, one with a value: the other is answered yes" "${out}" "yes: a value of ${env_file} is in the 1 commit of"
+has "several refs, one with a value: a ref with no new commit needs no check" "${out}" "refs/heads/three to refs/heads/three: no commit that origin does not have already, nothing to check"
+is "several refs, one with a value: the clean branch is not pushed either" "${one_before}" "$(on_remote refs/heads/one)"
+is "several refs, one with a value: the branch with the value is not pushed" "${two_before}" "$(on_remote refs/heads/two)"
+git reset -q --hard "${two_before}"
+
+# Two refs that share new commits: each commit is checked once.
+git checkout -q -b stacked-base main
+change README.md "stacked, first"
+git checkout -q -b stacked-top
+change README.md "stacked, second"
+run git push origin stacked-base stacked-top
+is "two refs that share new commits: it succeeds" 0 "${status}"
+is "two refs that share new commits: the two commits are checked once each, whichever ref comes first" 2 \
+  "$(printf '%s\n' "${out}" | sed -n 's/.*: \([0-9]*\) commit(s) that origin does not have.*/\1/p' | awk '{ sum += $1 } END { print sum + 0 }')"
+is "two refs that share new commits: both pushed" "$(head_of stacked-base) $(head_of stacked-top)" "$(on_remote refs/heads/stacked-base) $(on_remote refs/heads/stacked-top)"
+
+# A deleted ref publishes nothing.
+run git push origin --delete one
+is "deleted ref: the push succeeds" 0 "${status}"
+has "deleted ref: nothing to check" "${out}" "refs/heads/one is deleted on origin: no commit to check"
+is "deleted ref: deleted on the remote" "" "$(on_remote refs/heads/one)"
+
+# A deleted ref and a ref with a value in one push.
+git checkout -q two
+leak docs/setup.md "two, the value again"
+run git push origin :refs/heads/stacked-base two
+is "a deleted ref and a ref with a value: refused" 1 "${status}"
+is "a deleted ref and a ref with a value: nothing is deleted" "$(head_of stacked-base)" "$(on_remote refs/heads/stacked-base)"
+git reset -q --hard "${two_before}"
+
+# Tags: the commit a tag names is checked as a branch's.
+git tag on-main main
+run git push origin on-main
+is "tag on a pushed commit: it succeeds" 0 "${status}"
+has "tag on a pushed commit: nothing to check" "${out}" "refs/tags/on-main to refs/tags/on-main: no commit that origin does not have already, nothing to check"
+is "tag on a pushed commit: pushed" "$(head_of main)" "$(on_remote refs/tags/on-main)"
+
+git checkout -q -b tagged main
+change README.md "tagged, first"
+git tag -a -m "an annotated tag" annotated
+run git push origin annotated
+is "annotated tag on a commit the remote has not: it succeeds" 0 "${status}"
+has "annotated tag on a commit the remote has not: the commit is checked" "${out}" "refs/tags/annotated to refs/tags/annotated: 1 commit(s) that origin does not have"
+has "annotated tag on a commit the remote has not: its message is said not to be read" "${out}" "refs/tags/annotated is an annotated tag: its message is published too and is not read"
+
+# An annotated tag on a commit the remote has: no commit is published, the
+# tag's message is. The line does not say that there is nothing to check.
+git tag -a -m "an annotated tag on main" noted main
+run git push origin noted
+is "annotated tag on a pushed commit: it succeeds" 0 "${status}"
+has "annotated tag on a pushed commit: its message is said not to be read" "${out}" "refs/tags/noted to refs/tags/noted: no commit that origin does not have already. refs/tags/noted is an annotated tag: its message is published too and is not read"
+lacks "annotated tag on a pushed commit: not said to have nothing to check" "${out}" "nothing to check"
+
+# (One commit: the one under it is on the remote, pushed by the tag above,
+# and the remote says so.)
+leak docs/setup.md "tagged, the value"
+git tag light
+run git push origin light
+is "tag on a commit with a value: refused" 1 "${status}"
+has "tag on a commit with a value: the answer" "${out}" "yes: a value of ${env_file} is in the 1 commit of"
+is "tag on a commit with a value: not pushed" "" "$(on_remote refs/tags/light)"
+
+# A tag of a file names no commit: what it publishes cannot be checked.
+git tag of-a-file "$(git rev-parse main:README.md)"
+run git push origin of-a-file
+is "tag of a file: refused" 1 "${status}"
+has "tag of a file: says why" "${out}" "refs/tags/of-a-file names no commit (a tag of a file or of a folder), so what it would publish cannot be checked"
+is "tag of a file: not pushed" "" "$(on_remote refs/tags/of-a-file)"
+
+# --- pre-push: a force push, merges --------------------------------------------
+
+# A rewritten commit: the old name on the remote is no ancestor. What is
+# checked is the rewritten commit, not the history under it.
+git checkout -q -b rewritten main
+change README.md "rewritten, first"
+run git push origin rewritten
+is "force push, the branch pushed first: it succeeds" 0 "${status}"
+old="$(head_of)"
+printf 'key: %s\n' "${value}" >> docs/setup.md
+git add docs/setup.md
+unhooked commit -q --amend -m "rewritten, first, amended with the value"
+run git push --force origin rewritten
+is "force push of a rewritten commit with a value: refused" 1 "${status}"
+has "force push of a rewritten commit with a value: the one commit is checked" "${out}" "yes: a value of ${env_file} is in the 1 commit of $(head_of main)..$(head_of)"
+is "force push of a rewritten commit with a value: the remote keeps the old one" "${old}" "$(on_remote refs/heads/rewritten)"
+git reset -q --hard "${old}"
+printf 'harmless\n' >> docs/setup.md
+git add docs/setup.md
+unhooked commit -q --amend -m "rewritten, first, amended"
+run git push --force origin rewritten
+is "force push of a rewritten commit, clean: it succeeds" 0 "${status}"
+has "force push of a rewritten commit, clean: the one commit is checked" "${out}" "refs/heads/rewritten to refs/heads/rewritten: 1 commit(s) that origin does not have"
+is "force push of a rewritten commit, clean: pushed" "$(head_of)" "$(on_remote refs/heads/rewritten)"
+
+# The remote has a commit this clone does not have (another clone pushed):
+# what is behind that commit is not known to be on the remote, so the
+# branch's commits are read from the last commit the remote names and this
+# clone has (main): the rewritten commit once more, and the new one. More
+# is read, never less, and a line says that a fetch would make it exact.
+git clone -q "${repo}.git" "${work}/push-other" 2> /dev/null
+(
+  cd "${work}/push-other" || exit 2
+  git config user.email other@example.com
+  git config user.name Other
+  git config commit.gpgsign false
+  git checkout -q rewritten
+  printf 'theirs\n' >> README.md
+  git commit -q -am "rewritten, by the other clone"
+  git push -q origin rewritten 2> /dev/null
+) || exit 2
+change docs/setup.md "rewritten, second"
+run git push --force origin rewritten
+is "force push over a commit this clone does not have: it succeeds" 0 "${status}"
+has "force push over a commit this clone does not have: the commits since main are checked" "${out}" "refs/heads/rewritten to refs/heads/rewritten: 2 commit(s) that origin does not have"
+has "force push over a commit this clone does not have: says that a fetch makes it exact" "${out}" "origin has 1 branch(es) or tag(s) at a commit that this clone does not have: what is behind them is not known to be there, so more commits may be read than the push publishes. \`git fetch\` first makes it exact."
+
+# main merged into a branch that was never pushed: main's commits are on
+# the remote, the branch's own and the merge are checked, as one range.
+git checkout -q main
+change README.md "main, third"
+run git push origin main
+is "main moves on: pushed" 0 "${status}"
+git checkout -q -b fresh main~1
+change docs/setup.md "fresh, first"
+unhooked merge -q --no-edit main || exit 2
+change docs/setup.md "fresh, second"
+run git push origin fresh
+is "new branch with main merged in: it succeeds" 0 "${status}"
+has "new branch with main merged in: its two commits and the merge" "${out}" "refs/heads/fresh to refs/heads/fresh: 3 commit(s) that origin does not have"
+has "new branch with main merged in: as one range, from main" "${out}" "is in the 3 commits of $(head_of main)..$(head_of)"
+lacks "new branch with main merged in: not one by one" "${out}" "checked one by one"
+
+# main merged into a branch that was pushed before: the old branch and main
+# are both behind the new commits and neither holds the other, so no one
+# range is those commits. They are checked one by one.
+git checkout -q -b topic main
+change docs/setup.md "topic, first"
+run git push origin topic
+is "topic: pushed" 0 "${status}"
+git checkout -q main
+change README.md "main, fourth"
+run git push origin main
+is "main moves on again: pushed" 0 "${status}"
+git checkout -q topic
+change docs/setup.md "topic, second"
+unhooked merge -q --no-edit main || exit 2
+change docs/setup.md "topic, third"
+run git push origin topic
+is "pushed branch with main merged in, clean: it succeeds" 0 "${status}"
+has "pushed branch with main merged in: its two new commits and the merge" "${out}" "refs/heads/topic to refs/heads/topic: 3 commit(s) that origin does not have, checked one by one"
+is "pushed branch with main merged in: each of the three is asked about" 3 "$(printf '%s\n' "${out}" | grep -c "^no: no value of ${env_file} is in the 1 commit of ")"
+is "pushed branch with main merged in, clean: pushed" "$(head_of)" "$(on_remote refs/heads/topic)"
+
+pushed="$(head_of)"
+git checkout -q main
+change README.md "main, fifth"
+run git push origin main
+is "main moves on a third time: pushed" 0 "${status}"
+git checkout -q topic
+change docs/setup.md "topic, fourth"
+unhooked merge -q --no-edit main || exit 2
+leak docs/setup.md "topic, the value, in the last of the three"
+run git push origin topic
+is "pushed branch with main merged in, a value in one commit: refused" 1 "${status}"
+has "pushed branch with main merged in, a value: checked one by one" "${out}" "3 commit(s) that origin does not have, checked one by one"
+has "pushed branch with main merged in, a value: the answer" "${out}" "yes: a value of ${env_file} is in the 1 commit of"
+has "pushed branch with main merged in, a value: what an agent does" "${out}" "It never uses --no-verify."
+is "pushed branch with main merged in, a value: the remote keeps what it had" "${pushed}" "$(on_remote refs/heads/topic)"
+
+# --- pre-push: what is on the remote already, and a remote that is unknown -----
+
+# A value that is on the remote already (pushed before there was a hook) is
+# not asked about again by a push that does not publish it: a new branch is
+# checked for its own commits.
+new_repo published
+leak docs/setup.md "main, a value from before the hook"
+unhooked push -q origin main 2> /dev/null || exit 2
+git checkout -q -b later
+change README.md "later, first"
+run git push origin later
+is "new branch on a history with a value that is pushed already: it succeeds" 0 "${status}"
+has "new branch on such a history: only its own commit is checked" "${out}" "refs/heads/later to refs/heads/later: 1 commit(s) that origin does not have"
+
+# The same branch to a remote that has nothing (here by its URL, in the
+# place of a name): the whole history is what the push publishes there, the
+# old value with it.
+git init -q --bare "${work}/published-elsewhere.git"
+run git push "${work}/published-elsewhere.git" later
+is "push to a remote that has nothing, a value in the history: refused" 1 "${status}"
+has "push to a remote that has nothing: the whole history is checked" "${out}" "refs/heads/later to refs/heads/later: 3 commit(s) that ${work}/published-elsewhere.git does not have"
+has "push to a remote that has nothing: the answer" "${out}" "yes: a value of ${env_file} is in the 3 commits of $(head_of)."
+
+# Another named remote: what origin has is not known to be there. The
+# remote itself says what it has.
+git init -q --bare "${work}/published-second.git"
+git remote add second "${work}/published-second.git"
+unhooked push -q second main 2> /dev/null || exit 2
+run git push second later
+is "second remote, the branch new there: it succeeds" 0 "${status}"
+has "second remote, the branch new there: its commit is checked, though origin has it" "${out}" "refs/heads/later to refs/heads/later: 1 commit(s) that second does not have"
+
+# Once the branch is there, the remote says so, whether it is pushed to by
+# a name or by its URL: the new commit only.
+unhooked push -q "${work}/published-elsewhere.git" later 2> /dev/null || exit 2
+change README.md "later, second"
+run git push "${work}/published-elsewhere.git" later
+is "existing branch on a remote given by its URL: it succeeds" 0 "${status}"
+has "existing branch on a remote given by its URL: only the new commit is checked" "${out}" "refs/heads/later to refs/heads/later: 1 commit(s) that ${work}/published-elsewhere.git does not have"
+
+# --- pre-push in a linked worktree, and without an answer ----------------------
+
+new_repo linked-push
+unhooked push -q origin main 2> /dev/null || exit 2
+git worktree add -q "${work}/linked-push-worktree" -b story
+cd "${work}/linked-push-worktree" || exit 2
+change README.md "story, first"
+run git push origin story
+is "linked worktree, push, clean: it succeeds" 0 "${status}"
+has "linked worktree, push: the main worktree's check-secrets" "${out}" "using the one of the main worktree (${repo}/web/node_modules)"
+has "linked worktree, push: the main worktree's env file" "${out}" "no: no value of ${env_file} of the main worktree (${repo}) is in the 1 commit of"
+is "linked worktree, push, clean: pushed" "$(head_of)" "$(on_remote refs/heads/story)"
+
+pushed="$(head_of)"
+leak docs/setup.md "story, the value"
+run git push origin story
+is "linked worktree, push with a value: refused" 1 "${status}"
+has "linked worktree, push with a value: the answer" "${out}" "yes: a value of ${env_file} of the main worktree (${repo}) is in the 1 commit of"
+lacks "linked worktree, push with a value: the value is not shown" "${out}" "${value}"
+is "linked worktree, push with a value: the remote keeps what it had" "${pushed}" "$(on_remote refs/heads/story)"
+git reset -q --hard "${pushed}"
+change README.md "story, second"
+
+# The check could not look.
+stand_in "${repo}" 'console.error("check-secrets: could not look: made up for the test"); process.exitCode = 2;'
+run git push origin story
+is "push, check-secrets ends with 2: refused" 1 "${status}"
+has "push, check-secrets ends with 2: its reason is shown" "${out}" "check-secrets: could not look: made up for the test"
+has "push, check-secrets ends with 2: says that it is refused" "${out}" "the push is refused: check-secrets did not answer"
+is "push, check-secrets ends with 2: the remote keeps what it had" "${pushed}" "$(on_remote refs/heads/story)"
+
+# It ends with 0 and says nothing.
+stand_in "${repo}" ''
+run git push origin story
+is "push, check-secrets ends with 0 without a no: refused" 1 "${status}"
+has "push, check-secrets ends with 0 without a no: says so" "${out}" "check-secrets ended with 0 and without a \"no\""
+is "push, check-secrets ends with 0 without a no: the remote keeps what it had" "${pushed}" "$(on_remote refs/heads/story)"
+
+# No check-secrets in either place.
+rm -rf "${repo}/web/node_modules"
+run git push origin story
+is "push without check-secrets: refused" 1 "${status}"
+has "push without check-secrets: says so" "${out}" "check-secrets is not installed"
+has "push without check-secrets: says what to run" "${out}" "Run \`nvm use && yarn install\` in web/."
+is "push without check-secrets: the remote keeps what it had" "${pushed}" "$(on_remote refs/heads/story)"
+
+has "push without check-secrets: refused in the words of the command" "${out}" "the push is refused: check-secrets did not answer (the reason is above). A push goes through only when the check ran and said \"no\".
+  - Where the reason says what to run (\`nvm use\`, \`yarn install\` in web/), run it and try again.
+  - Otherwise an agent stops and reports the reason. It does not use --no-verify here either."
+
+# With no command in either place there is nothing to say which commits a
+# push publishes: one that publishes none is refused as well.
+unhooked push -q origin main:refs/heads/to-delete 2> /dev/null || exit 2
+git tag pushed-already "${pushed}"
+run git push origin pushed-already :refs/heads/to-delete
+is "push that publishes no commit, with no command in either place: refused" 1 "${status}"
+has "push that publishes no commit, with no command in either place: says so" "${out}" "check-secrets is not installed"
+is "push that publishes no commit, with no command in either place: the tag is not pushed" "" "$(on_remote refs/tags/pushed-already)"
+
+# With the command and without the check beside it (an install that is not
+# whole), a push that publishes no commit asks nothing of check-secrets, and
+# goes through without it: a deleted ref, a tag on a commit the remote has.
+mkdir -p "${repo}/web/node_modules/.bin"
+ln -s "${script}" "${repo}/web/node_modules/.bin/check-secrets-hook"
+run git push origin story
+is "push without the check beside the command: refused" 1 "${status}"
+has "push without the check beside the command: says so" "${out}" "check-secrets is not installed: there is no check-secrets beside ${repo}/web/node_modules/.bin/check-secrets-hook"
+run git push origin pushed-already :refs/heads/to-delete
+is "push that publishes no commit, without check-secrets: it succeeds" 0 "${status}"
+is "push that publishes no commit, without check-secrets: the tag is pushed" "${pushed}" "$(on_remote refs/tags/pushed-already)"
+is "push that publishes no commit, without check-secrets: the ref is deleted" "" "$(on_remote refs/heads/to-delete)"
+
+# No node: refused.
+install "${repo}"
+run env -u BASH_ENV PATH="${work}/tools" git push origin story
+is "push without node on the PATH: refused" 1 "${status}"
+has "push without node on the PATH: says so" "${out}" "node is not on the PATH, so check-secrets cannot run."
+is "push without node on the PATH: the remote keeps what it had" "${pushed}" "$(on_remote refs/heads/story)"
+
+# With all of it back, the push goes through.
+run git push origin story
+is "push with check-secrets and node back: it succeeds" 0 "${status}"
+is "push with check-secrets and node back: pushed" "$(head_of)" "$(on_remote refs/heads/story)"
+
+# --- pre-push: what the remote has is asked of the remote ----------------------
+
+# This clone's memory of the remote, its remote-tracking refs, can say that
+# the remote has a commit which is not there any more. A branch with the
+# value was pushed (past the hook), then deleted on the remote by someone
+# else: the remote-tracking ref stays, and the branch is pushed again.
+new_repo stale
+unhooked push -q origin main 2> /dev/null || exit 2
+git checkout -q -b gone
+leak docs/setup.md "gone, the value"
+unhooked push -q origin gone 2> /dev/null || exit 2
+git --git-dir="${repo}.git" update-ref -d refs/heads/gone
+is "branch deleted on the remote: this clone still remembers it there" "$(head_of gone)" "$(git rev-parse --verify --quiet refs/remotes/origin/gone)"
+run git push origin gone
+is "branch deleted on the remote, pushed again with a value: refused" 1 "${status}"
+has "branch deleted on the remote, pushed again: its commit is checked" "${out}" "refs/heads/gone to refs/heads/gone: 1 commit(s) that origin does not have"
+has "branch deleted on the remote, pushed again: the answer" "${out}" "yes: a value of ${env_file} is in the 1 commit of"
+is "branch deleted on the remote, pushed again: not pushed" "" "$(on_remote refs/heads/gone)"
+
+# A fetch without --prune keeps the remote-tracking ref: another branch on
+# top of the deleted one publishes its commit too.
+unhooked fetch -q origin 2> /dev/null
+is "after a fetch without prune: the remote-tracking ref is still there" "$(head_of gone)" "$(git rev-parse --verify --quiet refs/remotes/origin/gone)"
+git checkout -q -b on-top
+change README.md "on top, first"
+run git push origin on-top
+is "new branch on top of one the remote no longer has: refused" 1 "${status}"
+has "new branch on top of one the remote no longer has: both commits are checked" "${out}" "refs/heads/on-top to refs/heads/on-top: 2 commit(s) that origin does not have"
+is "new branch on top of one the remote no longer has: not pushed" "" "$(on_remote refs/heads/on-top)"
+
+# A branch that was set back on the remote by someone else: git names the
+# older commit to the hook, and the remote-tracking ref still has the newer.
+git checkout -q -b set-back main
+leak docs/setup.md "set back, the value"
+unhooked push -q origin set-back 2> /dev/null || exit 2
+git --git-dir="${repo}.git" update-ref refs/heads/set-back "$(head_of main)"
+run git push origin set-back
+is "branch set back on the remote, pushed again with a value: refused" 1 "${status}"
+has "branch set back on the remote, pushed again: the answer" "${out}" "yes: a value of ${env_file} is in the 1 commit of $(head_of main)..$(head_of)"
+is "branch set back on the remote, pushed again: the remote keeps what it had" "$(head_of main)" "$(on_remote refs/heads/set-back)"
+
+# The remote's name leads elsewhere now: its URL was changed, or it has a
+# URL of its own for pushing. What the old place had says nothing.
+git init -q --bare "${work}/stale-moved.git"
+git init -q --bare "${work}/stale-pushurl.git"
+git remote set-url origin "${work}/stale-moved.git"
+run git push origin gone
+is "remote whose URL was changed: the push of a branch with a value is refused" 1 "${status}"
+has "remote whose URL was changed: the whole history is checked" "${out}" "refs/heads/gone to refs/heads/gone: 2 commit(s) that origin does not have"
+is "remote whose URL was changed: nothing pushed" "" "$(git ls-remote "${work}/stale-moved.git")"
+git remote set-url origin "${repo}.git"
+git config remote.origin.pushurl "${work}/stale-pushurl.git"
+run git push origin gone
+is "remote with a URL of its own for pushing: the push of a branch with a value is refused" 1 "${status}"
+has "remote with a URL of its own for pushing: the whole history is checked" "${out}" "refs/heads/gone to refs/heads/gone: 2 commit(s) that origin does not have"
+is "remote with a URL of its own for pushing: nothing pushed" "" "$(git ls-remote "${work}/stale-pushurl.git")"
+git config --unset remote.origin.pushurl
+
+# A remote that cannot be asked: refused. (The script by itself: a push
+# that reaches no remote does not get as far as the hook.)
+out="$(printf 'refs/heads/gone %s refs/heads/gone %s\n' "$(head_of gone)" "${zero}" | "${repo}/web/node_modules/.bin/check-secrets-hook" --pushed origin "${work}/no-such-remote.git" 1 2>&1)"
+status=$?
+is "remote that cannot be asked what it has: an error" 2 "${status}"
+has "remote that cannot be asked what it has: says so" "${out}" "${work}/no-such-remote.git could not be asked what it has (\`git ls-remote\` failed)"
+has "remote that cannot be asked what it has: the push is refused" "${out}" "the push is refused: check-secrets did not answer"
+out="$(printf 'refs/heads/gone %s refs/heads/gone %s\n' "$(head_of gone)" "${zero}" | "${repo}/web/node_modules/.bin/check-secrets-hook" --pushed origin "" 1 2>&1)"
+status=$?
+is "no URL of the remote: an error" 2 "${status}"
+
+# --- pre-push: which place is asked, and what is printed of it -------------------
+
+# git gives the hook the URL with its rewriting done; `git ls-remote <url>`
+# would rewrite it once more. A clone that fetches from a mirror and pushes
+# to the place itself: the mirror has the branch with the value, the place
+# does not. A listing would be the mirror's, so none is made, and only what
+# git says of the pushed refs counts.
+new_repo places
+unhooked push -q origin main 2> /dev/null || exit 2
+run git push origin main:refs/heads/asked
+has "push to a remote that is asked: a line says so before the listing" "${out}" "check-secrets-hook: asking origin what it has (\`git ls-remote\`)"
+git init -q --bare "${work}/places-mirror.git"
+git init -q --bare "${work}/places-upstream.git"
+unhooked push -q "${work}/places-upstream.git" main 2> /dev/null || exit 2
+git checkout -q -b mirrored
+leak docs/setup.md "mirrored, the value"
+unhooked push -q "${work}/places-mirror.git" mirrored 2> /dev/null || exit 2
+git remote add up "${work}/places-upstream.git"
+git config "url.${work}/places-mirror.git.insteadOf" "${work}/places-upstream.git"
+git config "url.${work}/places-upstream.git.pushInsteadOf" "${work}/places-upstream.git"
+is "fetch from a mirror, push to the place itself: the two URLs of the remote" "${work}/places-mirror.git ${work}/places-upstream.git" "$(git remote get-url up) $(git remote get-url --push up)"
+run git push up mirrored
+is "push whose URL a listing would rewrite once more, a value on the mirror only: refused" 1 "${status}"
+has "push whose URL a listing would rewrite once more: the remote is not asked, and a line says so" "${out}" "up is not asked what it has: for a listing, git would go to another place than the push goes to"
+lacks "push whose URL a listing would rewrite once more: no listing" "${out}" "asking up what it has"
+has "push whose URL a listing would rewrite once more: the whole branch is read" "${out}" "refs/heads/mirrored to refs/heads/mirrored: 2 commit(s) that up does not have"
+is "push whose URL a listing would rewrite once more: not pushed" "" "$(git --git-dir="${work}/places-upstream.git" rev-parse --verify --quiet refs/heads/mirrored)"
+# Without a value the push goes through, read whole; an existing branch is
+# read from what git says it has there.
+git checkout -q -b plain main
+change README.md "plain, first"
+run git push up plain
+is "push whose URL a listing would rewrite once more, clean: it succeeds" 0 "${status}"
+has "push whose URL a listing would rewrite once more, clean: all of the new branch is read" "${out}" "refs/heads/plain to refs/heads/plain: 2 commit(s) that up does not have"
+change README.md "plain, second"
+run git push up plain
+has "push whose URL a listing would rewrite once more, an existing branch: the new commit" "${out}" "refs/heads/plain to refs/heads/plain: 1 commit(s) that up does not have"
+git config --unset "url.${work}/places-mirror.git.insteadOf"
+git config --unset "url.${work}/places-upstream.git.pushInsteadOf"
+
+# A remote whose URL is a relative path that is the name of another remote:
+# `git ls-remote origin` would list origin, which has the branch.
+unhooked push -q origin mirrored 2> /dev/null || exit 2
+git init -q --bare "${repo}/origin"
+git remote add public origin
+run git push public mirrored
+is "push to a path that is the name of another remote, a value: refused" 1 "${status}"
+has "push to a path that is the name of another remote: the remote is not asked" "${out}" "public is not asked what it has"
+is "push to a path that is the name of another remote: not pushed" "" "$(git ls-remote "${repo}/origin")"
+
+# A URL with a password or a token in it: git gives it whole to the hook,
+# as the remote's name too when the push is to the URL. Nothing the hook
+# prints has it. (ssh is a stand-in that runs the command here.)
+token='made-up-t0ken-of-nobody'
+printf '#!/bin/bash\nwhile [ $# -gt 1 ]; do shift; done\nexec bash -c "$1"\n' > "${work}/ssh"
+# The same, and from its second call on (the listing) it says its arguments
+# and fails, as an ssh that is refused does.
+printf '#!/bin/bash\necho call >> "%s/ssh-calls"\nif [ "$(grep -c . "%s/ssh-calls")" -gt 1 ]; then echo "ssh: refused: $*" >&2; exit 255; fi\nwhile [ $# -gt 1 ]; do shift; done\nexec bash -c "$1"\n' "${work}" "${work}" > "${work}/ssh-once"
+chmod +x "${work}/ssh" "${work}/ssh-once"
+git checkout -q -f plain
+change README.md "plain, third"
+run env GIT_SSH_COMMAND="${work}/ssh" GIT_SSH_VARIANT=simple git push "ssh://me:${token}@localhost${repo}.git" plain
+is "push to a URL with a token in it: it succeeds" 0 "${status}"
+has "push to a URL with a token in it: the remote is named without it" "${out}" "refs/heads/plain to refs/heads/plain: 3 commit(s) that ssh://localhost${repo}.git does not have"
+lacks "push to a URL with a token in it: the token is not printed" "${out}" "${token}"
+lacks "push to a URL with a token in it: nor the user before it" "${out}" "me:"
+git remote add with-token "ssh://me:${token}@localhost${repo}.git"
+change README.md "plain, fourth"
+pushed="$(on_remote refs/heads/plain)"
+run env GIT_SSH_COMMAND="${work}/ssh-once" GIT_SSH_VARIANT=simple git push with-token plain
+is "named remote with a token in its URL, the listing fails: refused" 1 "${status}"
+has "named remote with a token in its URL, the listing fails: the URL is named without it" "${out}" "ssh://localhost${repo}.git could not be asked what it has"
+has "named remote with a token in its URL, the listing fails: what ssh said is shown" "${out}" "ssh: refused:"
+lacks "named remote with a token in its URL, the listing fails: the token is not printed, in ssh's words either" "${out}" "${token}"
+is "named remote with a token in its URL, the listing fails: the remote keeps what it had" "${pushed}" "$(on_remote refs/heads/plain)"
+out="$(printf 'refs/heads/plain %s refs/heads/plain %s\n' "$(head_of plain)" "${zero}" | env GIT_ALLOW_PROTOCOL=file "${repo}/web/node_modules/.bin/check-secrets-hook" --pushed "https://x-access-token:${token}@host.example/a.git" "https://x-access-token:${token}@host.example/a.git" 1 2>&1)"
+status=$?
+is "https URL with a token, a listing that fails: an error" 2 "${status}"
+has "https URL with a token: named without it" "${out}" "https://host.example/a.git could not be asked what it has"
+lacks "https URL with a token: the token is not printed" "${out}" "${token}"
+lacks "https URL with a token: nor the user before it" "${out}" "x-access-token"
+
+# What ssh says beside a listing is no part of it: a word made of the
+# digits of a commit's name is not a commit the remote has.
+git checkout -q -b beside main
+leak docs/setup.md "beside, the value"
+printf '#!/bin/bash\necho "%s is a word of ssh" >&2\nwhile [ $# -gt 1 ]; do shift; done\nexec bash -c "$1"\n' "$(git rev-parse --short=12 HEAD)" > "${work}/ssh-talks"
+chmod +x "${work}/ssh-talks"
+run env GIT_SSH_COMMAND="${work}/ssh-talks" GIT_SSH_VARIANT=simple git push "ssh://localhost${repo}.git" beside
+is "ssh says the beginning of a commit's name beside the listing: the commit is still checked, refused" 1 "${status}"
+has "ssh says the beginning of a commit's name beside the listing: the answer" "${out}" "yes: a value of ${env_file} is in the 1 commit of"
+# Nor is its whole name, said there as a line of a listing would have it:
+# the listing is what git writes on its standard output, and what is said
+# beside it is shown and not read.
+printf '#!/bin/bash\nprintf "%%s\\trefs/heads/said-by-ssh\\n" "%s" >&2\nwhile [ $# -gt 1 ]; do shift; done\nexec bash -c "$1"\n' "$(head_of)" > "${work}/ssh-talks"
+run env GIT_SSH_COMMAND="${work}/ssh-talks" GIT_SSH_VARIANT=simple git push "ssh://localhost${repo}.git" beside
+is "ssh says a commit's whole name beside the listing, as a line of one: the commit is still checked, refused" 1 "${status}"
+has "ssh says a commit's whole name beside the listing: the answer" "${out}" "yes: a value of ${env_file} is in the 1 commit of"
+has "ssh says a commit's whole name beside the listing: what it said is shown" "${out}" "$(head_of)${tab}refs/heads/said-by-ssh"
+is "ssh says a commit's whole name beside the listing: not pushed" "" "$(on_remote refs/heads/beside)"
+
+# A token with a character written as %40: git hands it to ssh decoded, and
+# an ssh that says its arguments says it so. Neither form is printed.
+rm -f "${work}/ssh-calls"
+git checkout -q -f plain
+change README.md "plain, fifth"
+run env GIT_SSH_COMMAND="${work}/ssh-once" GIT_SSH_VARIANT=simple git push "ssh://me:made%40up-t0ken@localhost${repo}.git" plain
+is "URL with a token written with %40, the listing fails: refused" 1 "${status}"
+has "URL with a token written with %40, the listing fails: what ssh said is shown" "${out}" "ssh: refused:"
+lacks "URL with a token written with %40: not printed as it is written" "${out}" "made%40up-t0ken"
+lacks "URL with a token written with %40: not printed as ssh got it" "${out}" "made@up-t0ken"
+
+# --- pre-push: all of a commit is read ------------------------------------------
+
+# A replace ref puts another commit in the place of the one with the value,
+# for git's own commands; the push sends the real one.
+new_repo shown
+unhooked push -q origin main 2> /dev/null || exit 2
+git checkout -q -b replaced
+leak docs/setup.md "replaced, the value"
+with_value="$(head_of)"
+git checkout -q -b harmless main
+change docs/setup.md "harmless"
+git replace "${with_value}" "$(head_of)"
+git checkout -q -f replaced
+run git push origin replaced
+is "commit with a value behind a replace ref: the push is refused" 1 "${status}"
+has "commit with a value behind a replace ref: the answer" "${out}" "yes: a value of ${env_file} is in the 1 commit of"
+is "commit with a value behind a replace ref: not pushed" "" "$(on_remote refs/heads/replaced)"
+git replace -d "${with_value}" > /dev/null
+git reset -q --hard
+
+# Three settings of git's configuration that show less of a commit.
+git checkout -q -b in-a-message main
+printf 'a line\n' >> README.md
+git add README.md
+unhooked commit -q -m "the subject" -m "and below it: ${value}"
+git config format.pretty oneline
+run git push origin in-a-message
+is "format.pretty=oneline, a value below the subject of a message: the push is refused" 1 "${status}"
+has "format.pretty=oneline: found in the message" "${out}" "its message"
+run git -c format.pretty=oneline push origin in-a-message
+is "format.pretty=oneline given with -c to the push: refused as well" 1 "${status}"
+is "format.pretty=oneline: not pushed" "" "$(on_remote refs/heads/in-a-message)"
+git config --unset format.pretty
+git config i18n.logOutputEncoding UTF-16
+run git push origin in-a-message
+is "i18n.logOutputEncoding=UTF-16, a value in a message: the push is refused" 1 "${status}"
+has "i18n.logOutputEncoding=UTF-16: found in the message" "${out}" "its message"
+git config --unset i18n.logOutputEncoding
+run git -c i18n.logOutputEncoding=UTF-16 push origin in-a-message
+is "i18n.logOutputEncoding=UTF-16 given with -c to the push: refused as well" 1 "${status}"
+# Settings that are in the environment already are kept, also when their
+# number is written with a zero before it.
+run env GIT_CONFIG_COUNT=08 GIT_CONFIG_KEY_0=a.b GIT_CONFIG_VALUE_0=c GIT_CONFIG_KEY_1=a.b GIT_CONFIG_VALUE_1=c GIT_CONFIG_KEY_2=a.b GIT_CONFIG_VALUE_2=c GIT_CONFIG_KEY_3=a.b GIT_CONFIG_VALUE_3=c GIT_CONFIG_KEY_4=a.b GIT_CONFIG_VALUE_4=c GIT_CONFIG_KEY_5=a.b GIT_CONFIG_VALUE_5=c GIT_CONFIG_KEY_6=a.b GIT_CONFIG_VALUE_6=c GIT_CONFIG_KEY_7=format.pretty GIT_CONFIG_VALUE_7=oneline git push origin in-a-message
+is "eight settings in the environment, the last format.pretty=oneline: refused" 1 "${status}"
+has "eight settings in the environment: found in the message" "${out}" "its message"
+is "settings that show less of a message: not pushed" "" "$(on_remote refs/heads/in-a-message)"
+
+# A value in a message is taken out by writing the message again: the
+# commit step reads the staged changes, and an amend that changes no file
+# is accepted.
+has "value in a message: the push says how" "${out}" "Where the lines above say \"its message\", the value is in the message of a commit and in no file: write the message again"
+run git commit --amend -m "the subject" -m "and nothing below it"
+is "value in a message, the message written again by an amend: accepted" 0 "${status}"
+run git push origin in-a-message
+is "value in a message, the message written again: the push succeeds" 0 "${status}"
+is "value in a message, the message written again: pushed" "$(head_of)" "$(on_remote refs/heads/in-a-message)"
+
+
+git checkout -q -b side main
+change docs/setup.md "side, first"
+git checkout -q -b merging main
+change README.md "merging, first"
+unhooked merge -q --no-commit side > /dev/null 2>&1
+printf 'key: %s\n' "${value}" > brought-by-the-merge.md
+git add brought-by-the-merge.md
+unhooked commit -q -m "a merge that brings the value itself" || exit 2
+git config log.diffMerges off
+run git push origin merging
+is "log.diffMerges=off, a value that a merge itself brought: the push is refused" 1 "${status}"
+has "log.diffMerges=off: found in the merge" "${out}" "brought-by-the-merge.md, line 1"
+is "log.diffMerges=off: not pushed" "" "$(on_remote refs/heads/merging)"
+git config --unset log.diffMerges
+
+git checkout -q --orphan a-first-commit
+git rm -q -r -f --cached . > /dev/null
+printf 'key: %s\n' "${value}" > in-a-first-commit.md
+git add in-a-first-commit.md
+unhooked commit -q -m "a first commit with the value" || exit 2
+git config log.showRoot false
+run git push origin a-first-commit
+is "log.showRoot=false, a value in a first commit: the push is refused" 1 "${status}"
+has "log.showRoot=false: found in the first commit" "${out}" "in-a-first-commit.md, line 1"
+is "log.showRoot=false: not pushed" "" "$(on_remote refs/heads/a-first-commit)"
+git config --unset log.showRoot
+git checkout -q -f main
+
+# --- a refused push: the way that works -----------------------------------------
+
+# The value is in the last commit. Amending it is refused by the commit
+# step, whose change takes the value out; the commit is made again.
+new_repo remedy
+unhooked push -q origin main 2> /dev/null || exit 2
+git checkout -q -b last
+printf 'a line of the work\n' >> README.md
+printf 'key: %s\n' "${value}" >> docs/setup.md
+git add README.md docs/setup.md
+unhooked commit -q -m "last, the work and the value" || exit 2
+run git push origin last
+is "value in the last commit: the push is refused" 1 "${status}"
+has "value in the last commit: the push says how the commit is made again" "${out}" "For the last commit: \`git reset --soft HEAD~1\`, take the value out, \`git add\` the file, \`git commit\`, then push."
+has "value in the last commit: the push says that an amend is refused" "${out}" "Not \`git commit --amend\` and not a fixup"
+
+before="$(head_of)"
+printf '# setup\n' > docs/setup.md
+git add docs/setup.md
+run git commit --amend -m "last, amended"
+is "value in the last commit, taken out by an amend: the commit is refused" 1 "${status}"
+has "value in the last commit, taken out by an amend: the commit says how the commit is made again" "${out}" "make it again without the value: \`git reset --soft HEAD~1\`, take the value out, \`git add\` the file, \`git commit\`."
+run git commit --fixup HEAD
+is "value in the last commit, taken out by a fixup: the commit is refused" 1 "${status}"
+is "value in the last commit, amend and fixup: no commit" "${before}" "$(head_of)"
+git reset -q
+git checkout -q -- docs/setup.md
+
+git reset -q --soft HEAD~1
+printf '# setup\n' > docs/setup.md
+git add docs/setup.md
+run git commit -m "last, the work"
+is "value in the last commit, the commit made again without it: it succeeds" 0 "${status}"
+lacks "value in the last commit, made again: the value is in no commit of the branch" "$(git log -p main..last)" "${value}"
+run git push origin last
+is "value in the last commit, made again: the push succeeds" 0 "${status}"
+is "value in the last commit, made again: pushed" "$(head_of)" "$(on_remote refs/heads/last)"
+
+# The value is in an earlier commit: everything from that commit on is
+# made again as one commit.
+git checkout -q -b earlier main
+change README.md "earlier, first"
+leak docs/setup.md "earlier, the value"
+with_value="$(head_of)"
+change README.md "earlier, third"
+change README.md "earlier, fourth"
+run git push origin earlier
+is "value in an earlier commit: the push is refused" 1 "${status}"
+git reset -q --soft "${with_value}~1"
+printf '# setup\n' > docs/setup.md
+git add docs/setup.md
+run git commit -m "earlier, the rest as one commit"
+is "value in an earlier commit, the commits from it on made again as one: it succeeds" 0 "${status}"
+lacks "value in an earlier commit, made again: the value is in no commit of the branch" "$(git log -p main..earlier)" "${value}"
+run git push origin earlier
+is "value in an earlier commit, made again: the push succeeds" 0 "${status}"
+has "value in an earlier commit, made again: two commits" "${out}" "refs/heads/earlier to refs/heads/earlier: 2 commit(s) that origin does not have"
+
+# --- a merge that is answered "yes" for what the other branch did ----------------
+
+# main has a value from before the hook, pushed; a branch is pushed; main
+# takes the value out, pushed; the branch merges main. The merge is read
+# against the branch too, where main's change shows the line: a "yes" for a
+# commit the remote has. The lines say that a merge is there; rebasing in
+# the place of merging is the way.
+new_repo merged
+leak docs/setup.md "main, a value from before the hook"
+unhooked push -q origin main 2> /dev/null || exit 2
+git checkout -q -b work
+change README.md "work, first"
+run git push origin work
+is "branch on a main with a pushed value: pushed" 0 "${status}"
+before="$(head_of)"
+git checkout -q main
+printf '# setup\n' > docs/setup.md
+git add docs/setup.md
+unhooked commit -q -m "main, the value taken out" || exit 2
+unhooked push -q origin main 2> /dev/null || exit 2
+git checkout -q work
+unhooked merge -q --no-edit main || exit 2
+run git push origin work
+is "merge of a main that took a value out: refused, for main's own line" 1 "${status}"
+has "merge of a main that took a value out: says that a merge is among the commits, and what to do" "${out}" "A merge is among these commits. A merge is read against each of its parents"
+git reset -q --hard "${before}"
+unhooked rebase -q main > /dev/null 2>&1 || exit 2
+run git push --force origin work
+is "the same branch rebased onto main in the place of the merge: the push succeeds" 0 "${status}"
+lacks "the same branch rebased onto main: no word of a merge" "${out}" "A merge is among these commits"
+
+# --- pre-push: the lines of the push --------------------------------------------
+
+# No here-document in the hook files and the script: bash writes one to a
+# temporary file, and a loop that reads one does not run when the file
+# cannot be made (a full disk, a folder without write permission), which
+# would be a push with no ref to check.
+new_repo lines
+is "no here-document in pre-push, pre-commit and the script" "" "$(grep -n '<<' "${repo}/web/.githooks/pre-push" "${repo}/web/.githooks/pre-commit" "${script}" | grep -v '^[^:]*:[0-9]*:[[:space:]]*#')"
+
+# `cat` not on the PATH: the lines are read all the same.
+unhooked push -q origin main 2> /dev/null || exit 2
+git checkout -q -b branch
+leak docs/setup.md "branch, the value"
+mkdir "${work}/tools-without-cat"
+for name in bash git dirname basename sed grep node; do
+  printf '#!/bin/sh\nexec "%s" "$@"\n' "$(command -v "${name}")" > "${work}/tools-without-cat/${name}"
+  chmod +x "${work}/tools-without-cat/${name}"
+done
+run env -u BASH_ENV PATH="${work}/tools-without-cat" git push origin branch
+is "push without cat on the PATH, a value: refused" 1 "${status}"
+has "push without cat on the PATH: the answer" "${out}" "yes: a value of ${env_file} is in the 1 commit of"
+is "push without cat on the PATH: not pushed" "" "$(on_remote refs/heads/branch)"
+
+# Fewer lines arrive at the script than the hook gave: not "no ref".
+out="$(printf '' | "${repo}/web/node_modules/.bin/check-secrets-hook" --pushed origin "${repo}.git" 1 2>&1)"
+status=$?
+is "the script, fewer lines than the hook says: an error" 2 "${status}"
+has "the script, fewer lines than the hook says: says so" "${out}" "the lines of the push could not be read: git gave 1, and 0 arrived here"
+out="$(printf '' | "${repo}/web/node_modules/.bin/check-secrets-hook" --pushed origin "${repo}.git" 0 2>&1)"
+status=$?
+is "the script, no line and none said: nothing to check" 0 "${status}"
+
+# The hook without a standard input: refused.
+out="$("${repo}/web/.githooks/pre-push" origin "${repo}.git" 2>&1 <&-)"
+status=$?
+is "pre-push without a standard input: refused" 1 "${status}"
+has "pre-push without a standard input: says so" "${out}" "the lines git gives for the refs of the push could not be read"
+
+# What is pushed given by a revision with a space in it.
+unhooked commit -q --allow-empty -m "two words" || exit 2
+run git push origin ":/two words:refs/heads/by-a-revision"
+is "push of a revision with a space in it, a value under it: refused" 1 "${status}"
+has "push of a revision with a space in it: read and answered" "${out}" "yes: a value of ${env_file} is in the 2 commits of"
+
+# --- pre-push: git fails, or the check, in the middle ---------------------------
+
+# The script by itself, with a git on the PATH that fails, or answers
+# otherwise, for one command: `broken_git <pattern of the arguments> <shell
+# text>`, the pattern as a `case` of sh takes it. (Not through `git push`:
+# git puts its own folder before the PATH of a hook.)
+real_git="$(command -v git)"
+mkdir "${work}/broken"
+broken_git() {
+  printf '#!/bin/sh\ncase "$*" in\n  %s) %s ;;\nesac\nexec "%s" "$@"\n' "$1" "$2" "${real_git}" > "${work}/broken/git"
+  chmod +x "${work}/broken/git"
+}
+# pushing <local ref>: the script as pre-push runs it for that branch, new
+# on the remote, with the broken git.
+pushing() {
+  out="$(printf '%s %s %s %s\n' "$1" "$(head_of "$1")" "$1" "${2:-${zero}}" | env -u BASH_ENV PATH="${work}/broken:${PATH}" "${repo}/web/node_modules/.bin/check-secrets-hook" --pushed origin "${repo}.git" 1 2>&1)"
+  status=$?
+}
+
+broken_git '"no such command"' 'exit 1'
+pushing refs/heads/branch
+is "the script with the stand-in of git that breaks nothing: the value is found" 1 "${status}"
+
+broken_git '"rev-list --count --stdin"' 'exit 1'
+pushing refs/heads/branch
+is "git cannot count the commits to publish: an error" 2 "${status}"
+has "git cannot count the commits to publish: says so" "${out}" "git could not list the commits refs/heads/branch would publish"
+
+broken_git '"cat-file --batch-check"' 'exit 1'
+pushing refs/heads/branch
+is "git cannot say which commits of the remote this clone has: an error" 2 "${status}"
+has "git cannot say which commits of the remote this clone has: says so" "${out}" "git could not say which commits of origin this clone has"
+
+# What git says the pushed ref has on the remote now is taken, also when
+# the remote's own list does not have it (the two are asked one after the
+# other): here the commit with the value is said to be there, and the one
+# after it is the push.
+broken_git '"no such command"' 'exit 1'
+pushing refs/heads/branch "$(head_of branch~1)"
+is "git's word for what the pushed ref has on the remote: taken" 0 "${status}"
+has "git's word for what the pushed ref has on the remote: the commits since are checked" "${out}" "refs/heads/branch to refs/heads/branch: 1 commit(s) that origin does not have"
+
+# A line of the listing's output that is no line of a listing does not say
+# what the remote has: the name of the pushed commit and words after it,
+# the name and a tab and something that is no ref, a line with a field more,
+# the beginning of the name in the place of the name.
+broken_git '"ls-remote -- "*' "printf '%s is what a line said\\n%s\\tnot-a-ref\\n%s\\trefs/heads/x\\tand more\\n%s\\trefs/heads/x\\n' $(head_of branch) $(head_of branch) $(head_of branch) $(git rev-parse --short=12 branch)"
+pushing refs/heads/branch
+is "lines among the listing that are no lines of a listing, with the pushed commit's name: not taken, the value is found" 1 "${status}"
+has "lines among the listing that are no lines of a listing: the commits are checked" "${out}" "refs/heads/branch to refs/heads/branch: 2 commit(s) that origin does not have"
+
+# A branch that is checked one by one: pushed, then main merged in, then
+# the value in its last commit.
+git reset -q --hard main
+change docs/setup.md "branch, first"
+unhooked push -q origin branch 2> /dev/null || exit 2
+pushed="$(head_of)"
+git checkout -q main
+change README.md "main, second"
+unhooked push -q origin main 2> /dev/null || exit 2
+git checkout -q branch
+change docs/setup.md "branch, second"
+unhooked merge -q --no-edit main || exit 2
+leak docs/setup.md "branch, the value in the last of three"
+
+broken_git '"no such command"' 'exit 1'
+pushing refs/heads/branch "${pushed}"
+is "one by one, the value in the last commit: found" 1 "${status}"
+has "one by one: said" "${out}" "3 commit(s) that origin does not have, checked one by one"
+
+# The second listing of the commits gives fewer than were counted: the
+# ones it leaves out would not be checked.
+broken_git '"rev-list --reverse --topo-order --stdin"' "exec \"${real_git}\" rev-parse refs/heads/main"
+pushing refs/heads/branch "${pushed}"
+is "one by one, the commits are not listed as they were counted: an error" 2 "${status}"
+has "one by one, the commits are not listed as they were counted: says so" "${out}" "git did not list the 3 commit(s) of refs/heads/branch a second time"
+
+# git names one commit as standing for all the remote has behind the new
+# ones, where two do: the range from it holds more commits than are to be
+# checked, and is not used.
+broken_git '"merge-base --independent "*' 'echo "$3"; exit 0'
+pushing refs/heads/branch "${pushed}"
+is "a range that holds more than the commits to check: the value is still found" 1 "${status}"
+has "a range that holds more than the commits to check: not used, one by one" "${out}" "3 commit(s) that origin does not have, checked one by one"
+is "a range that holds more than the commits to check: each of the three is asked about" 3 "$(printf '%s\n' "${out}" | grep -c "is in the 1 commit of ")"
+
+# The check cannot look at one of the commits that are checked one by one:
+# the push is refused (through the hook).
+git reset -q --hard HEAD~1
+stand_in "${repo}" 'console.error("check-secrets: could not look: made up for the test"); process.exitCode = 2;'
+run git push origin branch
+is "one by one, check-secrets ends with 2: the push is refused" 1 "${status}"
+has "one by one, check-secrets ends with 2: says that it is refused" "${out}" "the push is refused: check-secrets did not answer"
+is "one by one, check-secrets ends with 2: the remote keeps what it had" "${pushed}" "$(on_remote refs/heads/branch)"
+# A "yes" for one commit and no answer for a later one: both are said.
+stand_in "${repo}" 'const first = process.argv[3].startsWith(process.env.FIRST); if (first) { console.log("yes: made up for the test"); process.exitCode = 1; } else { console.error("check-secrets: could not look: made up for the test"); process.exitCode = 2; }'
+run env FIRST="$(git rev-list --reverse --topo-order "${pushed}..branch" "^main" | sed -n 1p)" git push origin branch
+is "one by one, a yes and then no answer: the push is refused" 1 "${status}"
+has "one by one, a yes and then no answer: the yes is said" "${out}" "the push is refused: a value of an env file that git ignores is in the commits it would publish"
+has "one by one, a yes and then no answer: and that the check did not answer" "${out}" "the push is refused: check-secrets did not answer"
+install "${repo}"
+
+# --- the script by itself -------------------------------------------------------
+
+run "${repo}/web/node_modules/.bin/check-secrets-hook"
+is "the script without an argument: the usage, an error" 2 "${status}"
+run "${repo}/web/node_modules/.bin/check-secrets-hook" --pushed origin
+is "the script, --pushed without the URL and the number of lines: the usage, an error" 2 "${status}"
+cd "${repo}" || exit 2
+out="$(printf 'refs/heads/main\n' | "${repo}/web/node_modules/.bin/check-secrets-hook" --pushed origin "${repo}.git" 1 2>&1)"
+status=$?
+is "the script, a line of a push that cannot be read: an error" 2 "${status}"
+has "the script, a line of a push that cannot be read: says so" "${out}" "a line of the push could not be read"
+
+run "${repo}/web/node_modules/.bin/check-secrets-hook" --in
+is "the script, --in without a folder: the usage, an error" 2 "${status}"
+run "${repo}/web/node_modules/.bin/check-secrets-hook" --node-hint 'nvm use' --unknown --staged
+is "the script, an option it does not know: the usage, an error" 2 "${status}"
+run "${repo}/web/node_modules/.bin/check-secrets-hook" --staged --in web
+is "the script, an option after the mode: the usage, an error" 2 "${status}"
+
+# --- a project at the top of the repository, in a new and empty repository -------
+
+# No commit yet; the package.json at the top; no .nvmrc; the packages
+# installed by npm. The installer makes both hook files, and the words of
+# the messages are this project's.
+repo="${work}/at-the-top"
+mkdir -p "${repo}/node_modules/.bin"
+cd "${repo}" || exit 2
+git init -q -b main .
+git config user.email test@example.com
+git config user.name Test
+git config commit.gpgsign false
+git config core.hooksPath .githooks
+printf '{}\n' > package.json
+printf '{}\n' > package-lock.json
+ln -s "${tool}" node_modules/.bin/check-secrets
+ln -s "${script}" node_modules/.bin/check-secrets-hook
+printf 'node_modules\n.env\n' > .gitignore
+printf 'MADE_UP_TOKEN=%s\n' "${value}" > .env
+run node "${tool}" install-hooks
+is "new and empty repository, install-hooks: 0" 0 "${status}"
+is "new and empty repository, install-hooks: both hook files are made" ".githooks/pre-commit: created
+.githooks/pre-push: created" "${out}"
+is "new and empty repository, install-hooks: git can run both" "yes yes" "$([ -x .githooks/pre-commit ] && echo yes) $([ -x .githooks/pre-push ] && echo yes)"
+has "new and empty repository, install-hooks: the project's values" "$(cat .githooks/pre-commit)" "check_secrets_folder=''
+check_secrets_node=''
+check_secrets_install='npm install'"
+
+git add -A
+run git commit -m "the first commit of the repository"
+is "new and empty repository, the first commit, clean: it succeeds" 0 "${status}"
+has "new and empty repository, the first commit: check-secrets looked" "${out}" "no: no value of .env is in the staged changes"
+
+before="$(head_of)"
+printf 'token: %s\n' "${value}" > notes.md
+git add notes.md
+run git commit -m "a value of the env file"
+is "after install-hooks, a commit with a value of an ignored env file: refused" 1 "${status}"
+has "after install-hooks, a commit with a value: the answer of check-secrets" "${out}" "yes: a value of .env is in the staged changes"
+lacks "after install-hooks, a commit with a value: the value is not shown" "${out}" "${value}"
+is "after install-hooks, a commit with a value: no commit" "${before}" "$(head_of)"
+
+git commit -q --no-verify -m "a value, past the commit hook"
+git init -q --bare "${repo}.git"
+git remote add origin "${repo}.git"
+run git push origin main
+is "after install-hooks, a push of such a commit made with --no-verify: refused" 1 "${status}"
+has "after install-hooks, a push of such a commit: the answer of check-secrets" "${out}" "yes: a value of .env is in the 2 commits of"
+lacks "after install-hooks, a push of such a commit: the value is not shown" "${out}" "${value}"
+is "after install-hooks, a push of such a commit: nothing pushed" "" "$(on_remote refs/heads/main)"
+
+# The words of the messages, of a project with no folder and no word for its
+# node.
+before="$(head_of)"
+printf 'harmless\n' > harmless.md
+git add harmless.md
+run env -u BASH_ENV PATH="${work}/tools" git commit -m "clean, no node"
+is "project at the top, no node on the PATH: refused" 1 "${status}"
+has "project at the top, no node on the PATH: says so, and names nothing to run for it" "${out}" "check-secrets-hook: node is not on the PATH, so check-secrets cannot run.
+check-secrets-hook: the commit is refused: check-secrets did not answer (the reason is above). A commit goes through only when the check ran and said \"no\".
+  - Where the reason says what to run (\`npm install\`), run it and try again."
+rm -rf node_modules
+run git commit -m "clean, nothing installed"
+is "project at the top, check-secrets not installed: refused" 1 "${status}"
+has "project at the top, check-secrets not installed: says where it looked, and what to run" "${out}" "check-secrets-hook: check-secrets is not installed: there is no node_modules/.bin/check-secrets-hook in ${repo}. Run \`npm install\`.
+check-secrets-hook: the commit is refused: check-secrets did not answer (the reason is above). A commit goes through only when the check ran and said \"no\".
+  - Where the reason says what to run (\`npm install\`), run it and try again."
+is "project at the top, without node and without check-secrets: no commit" "${before}" "$(head_of)"
+mkdir -p node_modules/.bin
+ln -s "${tool}" node_modules/.bin/check-secrets
+ln -s "${script}" node_modules/.bin/check-secrets-hook
+
+# A pre-push hook that has the block and does not read the lines of the push
+# before it (a file the block was pasted into by hand): the block reads no
+# standard input itself, and refuses.
+git reset -q --hard HEAD~1
+sed '/^refs=""$/,/^fi$/d' .githooks/pre-push > .githooks/pre-push.without
+mv .githooks/pre-push.without .githooks/pre-push
+chmod +x .githooks/pre-push
+lacks "pre-push without the lines that read the refs: they are gone from the file" "$(cat .githooks/pre-push)" "ref_count=0"
+run git push origin main
+is "pre-push whose block finds the lines of the push not read: refused" 1 "${status}"
+has "pre-push whose block finds the lines of the push not read: says so" "${out}" "check-secrets-hook: the push is refused: the lines git gives for the refs of the push were not read before this step."
+is "pre-push whose block finds the lines of the push not read: nothing pushed" "" "$(on_remote refs/heads/main)"
+
+echo
+echo "bash of this test: ${BASH_VERSION}; of the hook files and the command: $(env bash -c 'echo "${BASH_VERSION}"') ($(command -v bash)); $(git --version); node $(node --version)"
+echo "${passed} passed, ${failed} failed"
+[ "${failed}" -eq 0 ]

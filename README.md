@@ -6,6 +6,8 @@ It reads what is not committed of the env files of the repository (`.env`, `.env
 
 It needs no list of patterns and knows no provider's key format: what it looks for is what the repository itself keeps secret.
 
+git can put the question itself, before every commit and before every push: the package has a command for the hooks and one that writes the hook files of a project ("Hooks").
+
 ## What it looks for
 
 - **Which files:** `.env` and every `.env.*` (`.env.local`, `.env.development`, `.env.test.local`, …), at the root of the repository and in every folder below it: the packages of a monorepo, a service beside them. `.env.example` is never one of them, and a folder is none, whatever its name (a Python virtualenv called `.env`).
@@ -230,23 +232,289 @@ yarn check-secrets --commits origin/main..HEAD   # before a push
 
 The package holds its compiled files: the command runs after the install, with no ReScript build and no compiler in the repository that uses it. Its one dependency is the ReScript runtime the compiled files import.
 
-To have git ask the question itself, call it from a hook, for example `.git/hooks/pre-commit`:
+To have git ask the question itself, before a commit and before a push, see "Hooks".
+
+## Hooks
+
+Two more things of the package make hooks of the check: a second command, `check-secrets-hook`, which a hook file runs, and `check-secrets install-hooks`, which writes the hook files of a project.
 
 ```sh
-#!/bin/sh
-exec yarn check-secrets
+git config core.hooksPath .githooks   # once in each clone: the folder of the project's hooks, which is committed
+yarn check-secrets install-hooks      # in the folder of the package.json that has the package
+git add .githooks                     # the two files it made, pre-commit and pre-push
 ```
 
-A commit goes through on exit 0 only: a "yes" stops it, and so does a check that could not look. Two limits of this version concern a hook ("Limits of this version"): the commit that brings an env file in is stopped, and so is the one that takes a value out.
+The hooks need what the check needs, Node 22 or later and git, and bash, 3.2 or later.
 
-Where the `package.json` is in a folder below the root of the repository, the hook changes into that folder first; the check still reads the env files of the whole repository, and looks at all of the staged changes:
+### What the two hooks do
+
+- **pre-commit** runs `check-secrets-hook --staged`, which asks the check about the staged changes, as `check-secrets` without an argument does. A step of the hook that writes the index, a formatter, stands before it: what is checked is the index as the commit takes it.
+- **pre-push** runs `check-secrets-hook --pushed <remote> <url> <lines>`, which asks the check about the commits the push would publish: their changes and their messages, as `check-secrets --commits` does. The remote's name and URL are the two arguments git gives the hook; the lines git gives it on the standard input, one for each ref of the push, go to the command's standard input, and `<lines>` says how many they are, so that lines which did not arrive are told from a push without any. It reads the commits however they were made, so it reads what git runs no pre-commit hook for: the commits of a rebase, a cherry-pick, a revert, a merge, a commit made with `--no-verify`.
+
+Before the mode the command takes what the project knows, which changes the words of its messages and nothing else: `--in <folder>`, the folder of the project's package.json below the top of the repository; `--node-hint <command>`, what a person runs there to have the project's node on the PATH (`nvm use`); `--install-hint <command>`, what a person runs there to install the packages (`yarn install`).
+
+**A commit or a push goes through on a "no" only**, or when nothing was looked for (a clone without env files). The command exits with 0 then, with 1 for a "yes" and with 2 when there was no answer.
+
+- **yes** (`yes: a value of … is in …`, then which variable, and where): refused.
+  - Do not commit or push it. For a commit: take the value out of the staged changes and commit again. For a push: the value is in a commit, and a further commit that removes it leaves it there; the commit is made again without it ("Taking a value out of a commit"). A value that was pushed, or passed on in any way, is replaced where it came from.
+  - **An agent stops and reports** what the "yes" line says. It never uses `--no-verify`. The lines the hook prints say so.
+  - `--no-verify` is a person's decision, for the commits the check answers "yes" on purpose ("Limits of this version"), of two kinds. One adds an env file that is meant to be committed (one that no ignore rule names), or changes a value of such a file; the push after it needs no `--no-verify`, since what is committed of such a file is not looked for. The other takes a value out of a tracked file when the value is pushed already: the removed line is in the change, and the value is leaked all the same. Its push is answered "yes" too, and is let through with `--no-verify` only for a value that is published already and accepted as that.
+- **no answer**: refused as well, with the reason. The package is not installed, or not whole; `node` is not on the `PATH` or is older than 22; the remote could not be asked what it has; the lines git gives for the push did not arrive; the check ended with 2, by a signal, with a status and without the line that belongs to it (an exit of 0 counts as a "no" only with the check's "no:" or "nothing was looked for:" line, an exit of 1 as a "yes" only with its "yes:" line), or with anything else that is not an answer. Never a skip. An agent runs what the reason names, or stops and reports; it does not use `--no-verify` here either.
+
+### Taking a value out of a commit
+
+Of a commit that is not pushed. Removing the line and amending does not work: the change of `git commit --amend`, and of a fixup commit, takes the value out, the removed line is in it, and the commit hook answers "yes". The commit is made again instead:
 
 ```sh
-#!/bin/sh
-cd web && exec yarn check-secrets
+# the value is in the last commit
+git reset --soft HEAD~1        # the commit is gone, its changes are staged
+# take the value out of the file, then
+git add <the file>
+git commit                     # the staged changes no longer have the value
+git push
+
+# the value is in an earlier commit: everything from that commit on becomes one commit
+git reset --soft <the commit that brought the value in>~1
+# take the value out of the file, then git add, git commit and git push as above
 ```
 
-The hooks of a repository are run in its linked worktrees too. There git tells a hook where the repository is in the hook's environment (`GIT_DIR`, `GIT_INDEX_FILE`), and the check goes by that for what is staged, finds the top of the linked worktree from whichever folder the hook is in, and reads the main worktree's env files without it. The package has to be installed in the linked worktree, as in any checkout: without it there is no command, and the hook fails.
+The second form makes one commit of all that came after, a merge among it too: where another branch was merged in above the commit with the value, that branch's changes end up in the one new commit and the merge is gone; merge it again afterwards, or take the first form before merging. A value that is in the message of a commit and in no file (the lines say `its message`) needs neither: the message is written again, with `git commit --amend` for the last commit, which the commit hook accepts when no file changes, or with `reword` in a rebase for an earlier one.
+
+### Which commits a push is checked for
+
+For each ref of the push, the commits of its new name that the remote does not have. What the remote has is asked of the remote itself, at the URL of the push (`git ls-remote`, one more connection for each push): the commits its refs name now, where this clone has them, and the names git says the pushed refs have there. This clone's own memory of the remote, its remote-tracking refs, is not used: a branch that was deleted or set back on the remote since the last fetch, or a remote whose URL was changed, would pass a commit as published that is not there. When the remote cannot be asked, the push is refused. A commit the remote names and this clone does not have (the remote moved on since the last fetch) says nothing about what is behind it: more commits are read then, never fewer, a line says so, and `git fetch` first makes it exact. A line is printed before the remote is asked; no time limit is set for its answer (git has none for a listing over ssh), and Ctrl-C ends a push that waits.
+
+- **A new branch:** the commits no ref of the remote reaches. For a branch made from `main`, its own commits; never the history under it, whether the branch has an upstream or not.
+- **An existing branch:** the commits since what the remote has. A force push the same: the rewritten commits, not the ones they stand on.
+- **A tag:** the commit it names, as a branch. The message of an annotated tag is published with it and is not read (the check reads commits); the hook's line for the tag says so. A tag of something that is no commit is refused.
+- **A deleted ref, and a ref that publishes no commit** (a tag on a pushed commit): nothing is checked.
+- **Several refs:** each is checked, a commit they share once, and one "yes" refuses the push as a whole.
+- **The whole history** is read in one case, where it is what the push publishes: the remote names no commit that this clone has (the first push to a new remote).
+
+The listing is never another repository's than the one the push goes to. git gives the hook the URL with its rewriting done; asked with that URL, git would rewrite it once more (`url.*.insteadOf`, in a clone that fetches from a mirror and pushes to the place itself) or take it for the name of a remote (a remote whose URL is a relative path spelled like another remote). Where that would lead elsewhere, the remote is not asked, a line says so, and only what git says the pushed refs have there counts: an existing branch is read from there, a new branch whole.
+
+What the hook prints never has the user and the password or token of a URL (`https://user:token@host/…`), as they are written there or with a `%40` decoded, in its own lines or in what git and ssh say beside a listing. That is shown and never read: what the remote has is taken from the listing's standard output only, and there from the lines that are lines of a listing.
+
+All of a commit is read: git is told, for the check, not to follow replace refs (`git replace` changes what git shows of a commit, not what a push sends), and to show a whole message as it was written, what a merge brought and the changes of a first commit, whatever `format.pretty`, `i18n.logOutputEncoding`, `log.diffMerges` and `log.showRoot` say in the configuration or after `git -c`. So the three settings that "Limits of this version" names for `--commits` take nothing away from the push hook.
+
+### What is answered "yes" though nothing new is published
+
+- **A merge is read against each of its parents.** A branch that merges `main`, where a commit of `main` took a value out (or has one, in a line beside its change), is answered "yes" for the merge, for a line that only `main` touched and the remote has. The hook cannot tell that from a value the merge itself brought; its lines say that a merge is among the commits. Rebase onto `main` in the place of merging it: the branch's own commits are read then. Where the merge has to stay, it is a person's push with `--no-verify`.
+- **In a linked worktree, the push after the commit that adds a committed-on-purpose env file** is answered "yes" when a git-ignored env file of the main worktree holds the same value: what counts as committed for the main worktree's env files is the main worktree's own `HEAD`, which does not have the new file yet. A person's push with `--no-verify`.
+
+### What the hooks do not see
+
+- git runs no pre-commit hook for the commits of a rebase, a cherry-pick, a revert or a merge without conflicts, and none with `--no-verify`; `git commit --amend` shows a hook only what is newly staged. The push hook reads those commits, however they were made, before they leave the machine, with the exception that follows.
+- **A value written into an env file that is committed and that no rule ignores** is found by the commit hook only. Once such a commit exists, made past that hook (a rebase, a cherry-pick, `--no-verify`), the value counts as published for the check, in every env file that has it, and the push hook answers "no" or "nothing was looked for" ("Limits of this version").
+- The message of an annotated tag, and what the check itself does not find ("What it does not find").
+- **No hook runs** in a clone whose `core.hooksPath` does not name the folder of the hooks (a fresh clone, until it is set), in a worktree on a branch from before the hook files were committed (a worktree runs the hooks of the branch it has checked out), with `git push --no-verify`, or for what is not done with git on this machine (an edit or a merge on the host of the repository).
+- A `core.hooksPath` that is a relative path is read from the folder git runs in: a `git push` from inside `.git`, or with `--git-dir` from another folder, finds no hook there and runs none, without a word.
+- **No check in CI makes up for that**, and none could: a runner has no env file, so there is nothing to look for there. The check belongs on the machine that has the secrets. What CI can hold is the hook files: `check-secrets install-hooks --check`.
+
+### In a linked worktree
+
+The hooks of a repository are run in its linked worktrees too. There git tells a hook where the repository is in the hook's environment (`GIT_DIR`, `GIT_INDEX_FILE`), and the check goes by that for what is staged, finds the top of the linked worktree, and reads the main worktree's env files as well as its own.
+
+The command is looked for by the hook file, since a hook has to find the package before it can run anything of it: in the worktree's own `node_modules` first, under `node_modules/.bin/check-secrets-hook`. A linked worktree that has none uses the main worktree's copy, and says so in a line: every commit and every push needs the check, also in a worktree that only holds documents and never needed an install, and the values looked for are the main worktree's own. A worktree that has its own copy always uses it, so a branch that changes the version of the package is checked by the version it asks for. With no copy in either place the commit or the push is refused, also a push that publishes nothing.
+
+### The installer
+
+`check-secrets install-hooks` is run in the folder of the project's package.json, the one whose `node_modules` has the package.
+
+1. **It finds the folder of the hooks** from `core.hooksPath`. When that is not set, it stops and says so: git's own folder, `.git/hooks`, is not committed, and a hook there would protect one clone only. It stops as well when the setting names a folder that is not among the repository's files. `--hooks-dir <folder>` names the folder, from where the command is run, whatever the setting says.
+2. **It writes its block into `pre-commit` and `pre-push`**, between two marker lines, `# >>> check-secrets >>>` and `# <<< check-secrets <<<`:
+   - *no file:* it makes the file, the frame with the block. The frame sets `status=0` at its top and ends with `exit "${status}"`; each step is a block between two marker lines, and a step that refuses sets `status=1`, so that one attempt shows every refusal. The frame of `pre-push` reads the lines git gives for the refs of the push, once, into `refs` and `ref_count`: a standard input can be read once, and every step that needs the lines gets them from there;
+   - *the block is there:* it writes again what is between the two marker lines, and touches nothing else, no other step's block;
+   - *the frame is there without the block:* it puts the block before the frame's last line, after the steps the file has. A `pre-push` file gets it only when it reads the lines of the push as the frame does: the block reads no standard input itself, which a step before it may have read to its end, and refuses a push whose lines were not read;
+   - *a file of another shape* (one that ends in `exec`, the file of a tool that manages hooks, marker lines that are no pair) is left as it is: where the block goes in it is not guessed at. The block is printed, with where to paste it.
+3. **It fills in the project's values:** the folder it was run in, from the top of the repository; what a person runs for the project's node, `nvm use` where an `.nvmrc` is; what a person runs for its packages, by the lock file that is there (`yarn install`, `pnpm install`, `npm install`, `bun install`; `npm install` where there is none). Each is looked for in the folder it was run in and in those above it, up to the top. They are the words of the hook's messages, and decide nothing.
+4. **It prints one line for each file:** `created`, `updated`, `unchanged`, or `to be pasted by hand`. A file that git could not run is made executable. It exits with 0 when both files have the block, with 1 when one is to be pasted by hand, and with 2 when it could do nothing, with the reason.
+
+It does not commit, does not set `core.hooksPath`, and does not touch a project's CI. A second run changes nothing. After an upgrade of the package it is run again: what a new version writes otherwise is then written, and nothing else is.
+
+`check-secrets install-hooks --check` changes nothing, and answers whether the two files have the block this version writes for this project, and can be run: exit 0, or 1 with the file that has not. It is for a project's CI, where it keeps the committed hook files in step with the installed version. A runner's clone has no `core.hooksPath`, so the folder is named there:
+
+```sh
+yarn check-secrets install-hooks --check --hooks-dir .githooks
+```
+
+### The two hook files
+
+As the installer makes them where there is none, here for a project that has its package.json at the top of the repository, no `.nvmrc`, and npm's lock file. Copied by hand into a folder of hooks, they are the files `install-hooks --check` answers 0 for in such a project. Another project's differ in the three values near the top of the block.
+
+`pre-commit`:
+
+```sh
+#!/usr/bin/env bash
+
+# Pre-commit hook: the steps below run in the order written, each in a block
+# of its own between its two marker lines. A step that refuses the commit
+# sets status=1 and the hook goes on, so one attempt shows every refusal; the
+# hook's last line exits with the status.
+#
+# Adding a step: a new block before the last line, with nothing shared with
+# the other blocks except `status`. No `exec` and no `exit` inside a block:
+# either would skip the steps after it.
+
+status=0
+
+# >>> check-secrets >>>
+# Written by `check-secrets install-hooks` (@greenfinity/check-secrets), and
+# written again by its next run: change nothing between the two marker lines
+# by hand. `check-secrets install-hooks --check` says whether this is the
+# block of the installed version.
+#
+# Refuses the commit when a value of a git-ignored env file is in the staged
+# changes, and when the check could not look. A step that writes the index
+# (a formatter) stands before this one: what is checked is the index as the
+# commit takes it. What a "yes" means, and that an agent stops there and
+# never uses --no-verify, is in the lines the step prints and in the README
+# of the package, "Hooks".
+#
+# The project's values: the folder of its package.json below the top of the
+# repository (empty: the top itself), and what a person runs there for the
+# project's node and for its packages.
+check_secrets_folder=''
+check_secrets_node=''
+check_secrets_install='npm install'
+# The command is looked for here and not by the package: a hook has to find
+# the package before it can run anything of it. In this worktree's own
+# node_modules first; a linked worktree that has none uses the main
+# worktree's, and says so. With neither, the commit is refused.
+check_secrets_below="${check_secrets_folder:+/${check_secrets_folder}}"
+check_secrets_command='node_modules/.bin/check-secrets-hook'
+check_secrets_top="$(git rev-parse --show-toplevel 2> /dev/null)"
+check_secrets_main="$(git worktree list --porcelain 2> /dev/null | sed -n '1s/^worktree //p')"
+if [ "${check_secrets_main}" = "${check_secrets_top}" ]; then check_secrets_main=''; fi
+check_secrets_hook=''
+if [ -n "${check_secrets_top}" ] && [ -f "${check_secrets_top}${check_secrets_below}/${check_secrets_command}" ]; then
+  check_secrets_hook="${check_secrets_top}${check_secrets_below}/${check_secrets_command}"
+elif [ -n "${check_secrets_main}" ] && [ -f "${check_secrets_main}${check_secrets_below}/${check_secrets_command}" ]; then
+  check_secrets_hook="${check_secrets_main}${check_secrets_below}/${check_secrets_command}"
+  echo "check-secrets-hook: this worktree has no check-secrets installed: using the one of the main worktree (${check_secrets_main}${check_secrets_below}/node_modules)" >&2
+fi
+if [ -n "${check_secrets_hook}" ]; then
+  "${check_secrets_hook}" --in "${check_secrets_folder}" --node-hint "${check_secrets_node}" --install-hint "${check_secrets_install}" --staged || status=1
+else
+  check_secrets_where="${check_secrets_folder:+ in ${check_secrets_folder}/}"
+  check_secrets_there="${check_secrets_main:+, nor in ${check_secrets_main}${check_secrets_below} (the main worktree)}"
+  check_secrets_first="${check_secrets_node:+${check_secrets_node} && }"
+  check_secrets_named="${check_secrets_node:+\`${check_secrets_node}\`, }"
+  printf '%s\n' \
+    "check-secrets-hook: check-secrets is not installed: there is no ${check_secrets_command} in ${check_secrets_top:-a worktree that git does not name}${check_secrets_below}${check_secrets_there}. Run \`${check_secrets_first}${check_secrets_install}\`${check_secrets_where}." \
+    "check-secrets-hook: the commit is refused: check-secrets did not answer (the reason is above). A commit goes through only when the check ran and said \"no\"." \
+    "  - Where the reason says what to run (${check_secrets_named}\`${check_secrets_install}\`${check_secrets_where}), run it and try again." \
+    "  - Otherwise an agent stops and reports the reason. It does not use --no-verify here either." >&2
+  status=1
+fi
+# <<< check-secrets <<<
+
+exit "${status}"
+```
+
+`pre-push`:
+
+```sh
+#!/usr/bin/env bash
+
+# Pre-push hook: the steps below run in the order written, each in a block
+# of its own between its two marker lines. A step that refuses the push sets
+# status=1 and the hook goes on; the hook's last line exits with the status.
+#
+# git gives the hook the remote's name and URL as arguments, and one line
+# for each ref of the push on the standard input: <local ref> <local name>
+# <remote ref> <remote name>. The lines are read once, into `refs`, with
+# their number in `ref_count`, and a step that needs them gets them on its
+# own standard input. They are read with the shell's own `read`: no command
+# and no temporary file whose failure would look like a push without refs.
+# A standard input that is not there is not "no refs": the push is refused.
+#
+# Adding a step: a new block before the last line, with nothing shared with
+# the other blocks except `status`, `refs` and `ref_count`. No `exec` and no
+# `exit` inside a block: either would skip the steps after it.
+
+status=0
+refs=""
+ref_count=0
+if { exec 3<&0; } 2> /dev/null; then
+  while IFS= read -r ref_line <&3 || [ -n "${ref_line}" ]; do
+    [ -n "${ref_line}" ] || continue
+    refs="${refs}${ref_line}
+"
+    ref_count=$((ref_count + 1))
+  done
+  exec 3<&-
+else
+  echo "pre-push: the lines git gives for the refs of the push could not be read (no standard input): the push is refused" >&2
+  status=1
+fi
+
+# >>> check-secrets >>>
+# Written by `check-secrets install-hooks` (@greenfinity/check-secrets), and
+# written again by its next run: change nothing between the two marker lines
+# by hand. `check-secrets install-hooks --check` says whether this is the
+# block of the installed version.
+#
+# Refuses the push when a value of a git-ignored env file is in the commits
+# it would publish (their changes and their messages), and when the check
+# could not look. It reads the commits however they were made, so it reads
+# what git runs no pre-commit hook for: the commits of a rebase, a
+# cherry-pick, a merge, a commit made with --no-verify. One thing it does
+# not find in them: a value written into an env file that is committed and
+# that no rule ignores, which check-secrets takes for published once it is
+# committed; only the pre-commit step stops that. Which commits are read for
+# a new branch, a force push, a tag and a deleted ref, and what else is not
+# seen, is in the README of the package, "Hooks".
+#
+# The lines git gives for the refs of the push are the frame's: it reads
+# them once, before the steps, into `refs`, with their number in
+# `ref_count`. This step reads no standard input itself, which a step
+# before it may have read to its end, and refuses a push whose lines were
+# not read that way.
+#
+# The project's values: the folder of its package.json below the top of the
+# repository (empty: the top itself), and what a person runs there for the
+# project's node and for its packages.
+check_secrets_folder=''
+check_secrets_node=''
+check_secrets_install='npm install'
+# The command is looked for here and not by the package: a hook has to find
+# the package before it can run anything of it. In this worktree's own
+# node_modules first; a linked worktree that has none uses the main
+# worktree's, and says so. With neither, the push is refused.
+check_secrets_below="${check_secrets_folder:+/${check_secrets_folder}}"
+check_secrets_command='node_modules/.bin/check-secrets-hook'
+check_secrets_top="$(git rev-parse --show-toplevel 2> /dev/null)"
+check_secrets_main="$(git worktree list --porcelain 2> /dev/null | sed -n '1s/^worktree //p')"
+if [ "${check_secrets_main}" = "${check_secrets_top}" ]; then check_secrets_main=''; fi
+check_secrets_hook=''
+if [ -n "${check_secrets_top}" ] && [ -f "${check_secrets_top}${check_secrets_below}/${check_secrets_command}" ]; then
+  check_secrets_hook="${check_secrets_top}${check_secrets_below}/${check_secrets_command}"
+elif [ -n "${check_secrets_main}" ] && [ -f "${check_secrets_main}${check_secrets_below}/${check_secrets_command}" ]; then
+  check_secrets_hook="${check_secrets_main}${check_secrets_below}/${check_secrets_command}"
+  echo "check-secrets-hook: this worktree has no check-secrets installed: using the one of the main worktree (${check_secrets_main}${check_secrets_below}/node_modules)" >&2
+fi
+if [ "${ref_count+read}" != 'read' ]; then
+  echo "check-secrets-hook: the push is refused: the lines git gives for the refs of the push were not read before this step. The hook reads them once, into \`refs\` and \`ref_count\`, before its steps (the README of @greenfinity/check-secrets, \"Hooks\")." >&2
+  status=1
+elif [ -n "${check_secrets_hook}" ]; then
+  printf '%s' "${refs-}" | "${check_secrets_hook}" --in "${check_secrets_folder}" --node-hint "${check_secrets_node}" --install-hint "${check_secrets_install}" --pushed "${1:-}" "${2:-}" "${ref_count}" || status=1
+else
+  check_secrets_where="${check_secrets_folder:+ in ${check_secrets_folder}/}"
+  check_secrets_there="${check_secrets_main:+, nor in ${check_secrets_main}${check_secrets_below} (the main worktree)}"
+  check_secrets_first="${check_secrets_node:+${check_secrets_node} && }"
+  check_secrets_named="${check_secrets_node:+\`${check_secrets_node}\`, }"
+  printf '%s\n' \
+    "check-secrets-hook: check-secrets is not installed: there is no ${check_secrets_command} in ${check_secrets_top:-a worktree that git does not name}${check_secrets_below}${check_secrets_there}. Run \`${check_secrets_first}${check_secrets_install}\`${check_secrets_where}." \
+    "check-secrets-hook: the push is refused: check-secrets did not answer (the reason is above). A push goes through only when the check ran and said \"no\"." \
+    "  - Where the reason says what to run (${check_secrets_named}\`${check_secrets_install}\`${check_secrets_where}), run it and try again." \
+    "  - Otherwise an agent stops and reports the reason. It does not use --no-verify here either." >&2
+  status=1
+fi
+# <<< check-secrets <<<
+
+exit "${status}"
+```
 
 git tells a hook where the repository, its working tree and its index are in more than one way, and in some of them the folder a hook has changed into would pass for the top, or the index would be looked for below it. The check then finds the top itself, and reads the index from there:
 
@@ -265,7 +533,7 @@ Where it cannot tell, it says that it could not look, and the commit is stopped:
 
 ## Development
 
-The check is written in ReScript (`src/`, with the tests in `__tests__/`); the command, `bin/check-secrets.mjs`, is a short script of plain JavaScript that starts the compiled check.
+The check is written in ReScript (`src/`, with the tests in `__tests__/`), and so is the installer of the hook files; the command, `bin/check-secrets.mjs`, is a short script of plain JavaScript that starts the compiled check. The command for git hooks, `bin/check-secrets-hook`, is a script of bash.
 
 ```sh
 nvm use                                    # Node from .nvmrc
@@ -286,6 +554,8 @@ yarn check-secrets --commits origin/main..HEAD
 Without a build the command says that it could not look, and exits with 2. It never builds by itself.
 
 The tests make small git repositories in the system's temporary folder, some with linked worktrees and pre-commit hooks, and plant made-up values in made-up env files there. They need git, no network and no key, and nothing of the user's git configuration.
+
+The command for git hooks and the hook files the installer writes are tested through git, by commits and pushes in such repositories. Those cases are a script of bash, `__tests__/hooks/test-hooks`, which `yarn test` runs once with each bash the system has: the first on the `PATH`, and `/bin/bash` where that is another one (3.2 on macOS). It can be run by itself as well, after a build, and its last lines count its cases.
 
 CI (`.github/workflows/ci.yaml`) installs, builds, tests, and runs the built command over the commits of a pull request, or over the tracked files on `main`. A runner has no env file, so the workflow writes one with a made-up value generated in the run: git then really reads the commits, and the step passes on a "no" only.
 
@@ -316,7 +586,7 @@ After a stopped release `main` is ahead of `origin/main`, and a second run of th
 
 A feature branch never bumps the version: the release does.
 
-The package ships `bin/`, `src/` (the `.res` sources and the compiled `.res.mjs` files), `HISTORY.md`, this README and the licence; no test and no env file. A pack builds first (`prepack`), so that it holds the compiled files whoever makes it.
+The package ships `bin/` (the two commands), `src/` (the `.res` sources and the compiled `.res.mjs` files), `HISTORY.md`, this README and the licence; no test and no env file. A pack builds first (`prepack`), so that it holds the compiled files whoever makes it.
 
 ## Licence
 

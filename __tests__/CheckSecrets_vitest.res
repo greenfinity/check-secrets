@@ -2244,7 +2244,10 @@ let feed = (text, search: CheckSecrets_Searcher.t) => search.feed(text->NodeJs.B
     Usage
     ->said
     ->expect
-    ->toEqual((2, "usage: check-secrets [--tree | --commits <range>]"))
+    ->toEqual((
+      2,
+      "usage: check-secrets [--tree | --commits <range>]\n       check-secrets install-hooks [--check] [--hooks-dir <folder>]",
+    ))
   })
 })
 

@@ -10,6 +10,9 @@ let root = NodeJs.Process.process->NodeJs.Process.cwd
 // The command, as a person runs it.
 let script = `${root}/bin/check-secrets.mjs`
 
+// The command for git hooks, which the hook files of a project run.
+let hookScript = `${root}/bin/check-secrets-hook`
+
 let secret = "made-up-secret-0123456789"
 
 let environment = home =>
@@ -203,7 +206,7 @@ let hooked = `exec "${NodeJs.Process.process->NodeJs.Process.execPath}" "${scrip
 let hook = (repository, lines) => {
   let path = `${repository}/.git/hooks/pre-commit`
   repository->write(".git/hooks/pre-commit", `#!/bin/sh\n${lines}\n`)
-  path->TestLib_NodeJsGaps.Fs.chmodSync(0o755)
+  path->NodeJsGaps.Fs.chmodSync(0o755)
 }
 
 type committed = {status: option<int>, said: string, commits: string}
@@ -265,3 +268,33 @@ exit "$status"`,
   )
   (result.status, result.stdout->String.trim)
 }
+
+// The two commands of the package linked into the node_modules of a project, as a
+// package manager links them: of the project whose package.json is in this folder of the
+// repository, "" for its top.
+let installIn = (repository, folder) => {
+  let bin = `${repository}/${folder == "" ? "" : `${folder}/`}node_modules/.bin`
+  bin->NodeJs.Fs.mkdirSyncWith({recursive: true})
+  TestLib_NodeJsGaps.Fs.symlinkSync(~target=script, ~path=`${bin}/check-secrets`)
+  TestLib_NodeJsGaps.Fs.symlinkSync(~target=hookScript, ~path=`${bin}/check-secrets-hook`)
+}
+
+// A new repository with no commit, whose hooks are those of its folder .githooks, with
+// an env file that git ignores and the package installed at its top.
+let emptyRepository = () => {
+  let repository = folder()
+  repository->git(["init", "-q", "-b", "main"])
+  repository->git(["config", "core.hooksPath", ".githooks"])
+  repository->write(".gitignore", ".env\nnode_modules\n")
+  repository->write(".env", `KEY=${secret}\n`)
+  repository->installIn("")
+  repository
+}
+
+// The text of a file of the repository.
+let textOf = (repository, name) =>
+  `${repository}/${name}`->NodeJs.Fs.readFileSync->NodeJs.Buffer.toString
+
+// Whether a file of the repository is one that can be run.
+let runs = (repository, name) =>
+  (`${repository}/${name}`->NodeJsGaps.Fs.statSync).mode->Int.bitwiseAnd(0o111) != 0

@@ -29,6 +29,14 @@ module Fs = {
   // name one file or folder when this is the same for both. rescript-nodejs has no
   // binding of it.
   @module("node:fs") external realpathSync: string => string = "realpathSync"
+
+  // What a path leads to, every link followed: its mode says whether it can be run.
+  // rescript-nodejs has lstatSync only, which tells of a link itself.
+  @module("node:fs") external statSync: string => NodeJs.Fs.Stats.t = "statSync"
+
+  // The mode of a file: what makes a script one that can be run. rescript-nodejs has
+  // only the promise form.
+  @module("node:fs") external chmodSync: (string, int) => unit = "chmodSync"
 }
 
 module Os = {
