@@ -101,19 +101,23 @@ let targetsOf = files => {
       ->Array.toSorted(inOrder)
       ->Array.forEach(
         ({name, line, value}: CheckSecrets_Values.named) =>
-          // The one rule of what is looked for: trimmed, and not too short.
-          switch [value]->CheckSecrets_Values.lookedFor {
-          | [value] =>
-            let source = {file, name, line, staged}
-            switch sources->Map.get(value) {
-            | None => sources->Map.set(value, [source])
-            | Some(known) =>
-              if !(known->Array.some(known => known == source)) {
-                known->Array.push(source)
+          // The one rule of what is looked for: trimmed, and not too short; a value of
+          // several lines with the line ends a file can have, which are two values that
+          // the same line has, and so one that is told.
+          [value]
+          ->CheckSecrets_Values.lookedFor
+          ->Array.forEach(
+            value => {
+              let source = {file, name, line, staged}
+              switch sources->Map.get(value) {
+              | None => sources->Map.set(value, [source])
+              | Some(known) =>
+                if !(known->Array.some(known => known == source)) {
+                  known->Array.push(source)
+                }
               }
-            }
-          | _ => ()
-          },
+            },
+          ),
       )
     )
   )

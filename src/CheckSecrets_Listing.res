@@ -28,6 +28,18 @@
 // The values that the env files committed on purpose have in the last commit are
 // published. They are left out of what is looked for of every env file, whichever has
 // them as well (`publishedBy`).
+//
+// An env file on disk is read as UTF-8 text, and only as that: of bytes that are no such
+// text the values cannot be told, and that is an Error too (CheckSecrets_Values.textOf).
+// The versions git has of a tracked env file, the staged one and the committed one, are
+// read as the text their bytes give, whatever they are: the committed one is what it is
+// until the next commit, and git may store a file through a filter, encrypted, and a run
+// that stopped at it would stop every commit, the one that repairs the file among them.
+// What is no UTF-8 in a version gives values that are in no file: nothing is left out
+// for them, and nothing found. One such version is an Error all the same
+// (`stagedUnread`): a staged version that is no UTF-8 text, that the last commit does
+// not have and that git stores through no filter. A commit would take it, its values
+// cannot be told, and a person can stage the file again once it is saved as UTF-8.
 
 // An env file that was read: as an answer names it, the values to look for of it, and
 // those of its values that are not looked for because they are published: an env file
@@ -185,10 +197,11 @@ type read = {
     }
 
   // The values of the file on disk. None for these codes, which say that it is no file
-  // to read: any other failure is an Error.
+  // to read: any other failure is an Error, and so is a file that is no UTF-8 text.
   let onDisk = (root, path, ~noFile) =>
-    switch NodeJs.Path.join2(root, path)->NodeJs.Fs.readFileSync->NodeJs.Buffer.toString {
-    | text => path->valuesOf(text)->Result.map(values => Some(values))
+    switch NodeJs.Path.join2(root, path)->NodeJs.Fs.readFileSync->CheckSecrets_Values.textOf {
+    | Ok(text) => path->valuesOf(text)->Result.map(values => Some(values))
+    | Error(line) => Error(path->CheckSecrets_Files.notText(~line))
     | exception JsExn(error) =>
       switch error->codeOf {
       | Some(code) if noFile->Array.includes(code) => Ok(None)
@@ -196,8 +209,11 @@ type read = {
       }
     }
 
-  // A value as the search takes it: without the spaces around it.
-  let plain = value => value->String.trim
+  // A value as it is compared with the published ones: without the spaces around it, and
+  // with the line ends of a value of several lines as one kind. git checks a file out
+  // with other line ends than it stores (core.autocrlf, the eol attribute): the value on
+  // disk is the committed one all the same.
+  let plain = value => value->String.trim->String.replaceAllRegExp(/\r\n/g, "\n")
 
   // These values apart: those to look for, and those that are published, which an env
   // file has that is committed on purpose.
@@ -233,6 +249,40 @@ type read = {
       | Whole | NotPublished => []
       },
     )
+
+  // The name git is asked by for what the last commit has of a tracked env file, of
+  // whichever kind: to know whether the staged version is the committed one.
+  let lastOf = ({path, read}: CheckSecrets_Files.file) =>
+    switch read {
+    | NotCommitted({committedAt}) => `HEAD:${committedAt}`
+    | Whole | NotPublished => `HEAD:${path}`
+    }
+
+  // The first tracked env file whose staged version cannot be read and has to be: one
+  // that is no UTF-8 text, that the last commit does not have byte for byte, and that
+  // git stores through no filter; with the number of the line that has such bytes.
+  // `bytes` gives what git has at a name.
+  let stagedUnread = (root, files, ~bytes, ~environment) => {
+    let unread = files->Array.filterMap(({path} as file: CheckSecrets_Files.file) =>
+      switch bytes(`:0:${path}`) {
+      | Some(staged) =>
+        switch staged->CheckSecrets_Values.textOf {
+        | Ok(_) => None
+        | Error(line) =>
+          switch bytes(file->lastOf) {
+          | Some(last) if last->NodeJs.Buffer.equals(staged) => None
+          | _ => Some((path, line))
+          }
+        }
+      | None => None
+      }
+    )
+    CheckSecrets_Git.filtered(
+      root,
+      unread->Array.map(((path, _)) => path),
+      ~environment,
+    )->Result.map(filtered => unread->Array.find(((path, _)) => !(filtered->Array.includes(path))))
+  }
 
   // The text of the committed version of an env file that is committed on purpose. None
   // for any other file, and where the last commit has no such file. `version` gives the
@@ -323,11 +373,40 @@ let readIn = (root, ~environment) =>
   ->Result.map(CheckSecrets_Files.planned)
   ->Result.flatMap(files => {
     let ofGit = files->Array.filter(({tracked}) => tracked)
-    let names = ofGit->Array.flatMap(versionsOf)
-    CheckSecrets_Git.blobs(root, names, ~environment)->Result.flatMap(texts => {
-      let texts = Map.fromArray(
+    let names =
+      ofGit
+      ->Array.flatMap(file => file->versionsOf->Array.concat([file->lastOf]))
+      ->Set.fromArray
+      ->Set.toArray
+    CheckSecrets_Git.blobBytes(root, names, ~environment)
+    ->Result.flatMap(found => {
+      let found = Map.fromArray(
         names->Array.mapWithIndex(
-          (name, index) => (name, texts->Array.get(index)->Option.flatMap(text => text)),
+          (name, index) => (name, found->Array.get(index)->Option.flatMap(bytes => bytes)),
+        ),
+      )
+      let bytes = name => found->Map.get(name)->Option.flatMap(bytes => bytes)
+      root
+      ->stagedUnread(ofGit, ~bytes, ~environment)
+      ->Result.flatMap(
+        unread =>
+          switch unread {
+          | Some((path, line)) => Error(path->CheckSecrets_Files.stagedNotText(~line))
+          | None => Ok(found)
+          },
+      )
+    })
+    ->Result.flatMap(found => {
+      // Each version as the text its bytes give.
+      let texts = Map.fromArray(
+        names->Array.map(
+          name => (
+            name,
+            found
+            ->Map.get(name)
+            ->Option.flatMap(bytes => bytes)
+            ->Option.map(bytes => bytes->NodeJs.Buffer.toString),
+          ),
         ),
       )
       let version = name => texts->Map.get(name)->Option.flatMap(text => text)

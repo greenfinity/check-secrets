@@ -1124,29 +1124,32 @@ let repositoryFrom = (~ignore, ~committed, ~written) => {
     ->expect
     ->toEqual(NothingLookedFor(CheckSecrets_Files.noneIn(worktree->top, ~main=main->top)))
   })
-  // A GIT_DIR that names another repository than the one of the folder is a person's own
-  // setting: git's answer under it stands, the folder itself, and not the top of the
-  // repository the folder is in.
-  "is the folder itself when GIT_DIR names another repository than the folder's own"->testPromise(
+  // A GIT_DIR that names another repository than the one the folder is in: git takes the
+  // folder itself for the top of that repository's working tree, wherever it is. Whether
+  // it is, nothing says, and a hook that changed folder gets here too: the check does not
+  // say that there was nothing to look for, but that it could not look.
+  "cannot be told when GIT_DIR names another repository than the folder's own"->testPromise(
     async () => {
       let other = repositoryOf(None)
       let here = repositoryOf(None)
       here->write("packages/web/index.js", "export {};\n")
       let below = `${here}/packages/web`
-
-      (
-        await CheckSecrets.answer(
-          ~cwd=below,
-          ~arguments=[],
-          ~environment=environment(below)
-          ->Dict.toArray
-          ->Array.concat([("GIT_DIR", `${other}/.git`)])
-          ->Dict.fromArray
-          ->Some,
-        )
+      let answer = await CheckSecrets.answer(
+        ~cwd=below,
+        ~arguments=[],
+        ~environment=environment(below)
+        ->Dict.toArray
+        ->Array.concat([("GIT_DIR", `${other}/.git`)])
+        ->Dict.fromArray
+        ->Some,
       )
+      switch answer {
+      | CouldNotLook(reason) =>
+        reason->String.startsWith("the top of the working tree could not be told")
+      | _ => false
+      }
       ->expect
-      ->toEqual(NothingLookedFor(CheckSecrets_Files.noneIn(below->NodeJsGaps.Fs.realpathSync)))
+      ->toBe(true)
     },
   )
 })
@@ -1270,3 +1273,295 @@ let repositoryFrom = (~ignore, ~committed, ~written) => {
     ))
   })
 })
+
+// How an env file is read does not depend on where it is: one in a folder below the root,
+// and one of the main worktree read from a linked worktree, is read as the one at the
+// root is (CheckSecrets_Values): by the parser, line by line and as a shell reads it, a
+// value of several lines among them, and as UTF-8 text only.
+"check-secrets, an env file below the root or of the main worktree, read as any env file"->describe(
+  () => {
+    let first = "made-up-first-line-0123"
+    let last = "made-up-second-line-4567"
+    // Three env texts with a value that only one reading gives, and what is staged of it:
+    // a value that begins with a #, one the shell ends at a ;, one of several lines.
+    let readings = [
+      ("a value that begins with a #", "KEY=#made-up-0123456789\n", "#made-up-0123456789"),
+      ("the value a line sets after a ;", `OTHER=1; KEY=${secret}\n`, secret),
+      ("a value of several lines", `KEY="${first}\n${last}"\n`, `${first}\n${last}`),
+    ]
+    readings->Array.forEach(((reading, envFile, value)) => {
+      `finds ${reading} of an env file in a package folder`->test(
+        () => {
+          let repository = repositoryWith([("packages/web/.env.local", envFile)])
+          repository->stage("notes.txt", `the key is ${value} today\n`)
+          repository->answer([])->expect->toEqual((Some(1), "yes"))
+        },
+      )
+      `finds ${reading} of the main worktree's env file, from a linked worktree`->test(
+        () => {
+          let worktree = repositoryWith([(".env.local", envFile)])->linked
+          worktree->stage("notes.txt", `the key is ${value} today\n`)
+          worktree->answer([])->expect->toEqual((Some(1), "yes"))
+        },
+      )
+    })
+    "finds a value of several lines of the main worktree's env file in a commit of the linked worktree's branch"->test(
+      () => {
+        let worktree = repositoryWith([(".env.local", `KEY="${first}\n${last}"\n`)])->linked
+        worktree->commit("key.txt", `${first}\n${last}\n`)
+        worktree->answer(["--commits", "main..HEAD"])->expect->toEqual((Some(1), "yes"))
+      },
+    )
+    // What git shows of the commits is asked of it whatever the configuration says, in a
+    // linked worktree as anywhere.
+    "finds a value of the main worktree's env file in a commit message of a linked worktree, with format.pretty set to oneline"->test(
+      () => {
+        let main = repository()
+        let worktree = main->linked
+        worktree->git([
+          "commit",
+          "-q",
+          "--allow-empty",
+          "-m",
+          "a change",
+          "-m",
+          `the key is ${secret}`,
+        ])
+        main->git(["config", "format.pretty", "oneline"])
+        worktree->answer(["--commits", "main..HEAD"])->expect->toEqual((Some(1), "yes"))
+      },
+    )
+
+    // An env file in Latin-1, with a value that has a character outside ASCII.
+    let latin1 =
+      `KEY=made-up-s\u00e9cret-0123456789\n`->NodeJs.Buffer.fromStringWithEncoding(
+        NodeJs.StringEncoding.latin1,
+      )
+    let writeBytes = (repository, name, bytes) => {
+      repository->write(name, "")
+      `${repository}/${name}`->NodeJs.Fs.writeFileSync(bytes)
+    }
+    // How the command ended, whether it printed a "no", and whether it said this.
+    let ended = (repository, args, words) => {
+      let {status, output} = repository->check(args)
+      (status, output->String.includes("no:"), output->String.includes(words))
+    }
+    "exits 2 for an env file in a package folder that is no UTF-8 text, and names it"->test(() => {
+      let repository = repository()
+      repository->writeBytes("packages/web/.env.local", latin1)
+      repository->stage("config.js", `const key = "another";\n`)
+      repository
+      ->ended([], "packages/web/.env.local is not UTF-8 text: its line 1 has")
+      ->expect
+      ->toEqual((Some(2), false, true))
+    })
+    "exits 2 in a linked worktree for such an env file of the main worktree, and says whose it is"->test(
+      () => {
+        let main = repositoryOf(None)
+        main->writeBytes(".env.local", latin1)
+        let worktree = main->linked
+        worktree->stage("config.js", `const key = "another";\n`)
+        worktree
+        ->ended(
+          [],
+          `in the main worktree ${main->top}: .env.local is not UTF-8 text: its line 1 has`,
+        )
+        ->expect
+        ->toEqual((Some(2), false, true))
+      },
+    )
+    // The versions git has of a tracked env file are not a person's to save as UTF-8: the
+    // committed one is what it is until the next commit, and git may store a file
+    // through a filter. They are read as the text their bytes give, and the run goes on.
+    "goes on when the committed version of an env file is no UTF-8 text, and the one on disk was saved as UTF-8"->test(
+      () => {
+        let repository = repositoryFrom(~ignore="node_modules/\n", ~committed=[], ~written=[])
+        repository->writeBytes(
+          ".env.development",
+          `# K\u00e9sz\nNAME=a-placeholder-1\n`->NodeJs.Buffer.fromStringWithEncoding(
+            NodeJs.StringEncoding.latin1,
+          ),
+        )
+        repository->git(["add", ".env.development"])
+        repository->git(["commit", "-q", "-m", "an env file in Latin-1"])
+        // The commit that repairs it.
+        repository->stage(".env.development", `# K\u00e9sz\nNAME=a-placeholder-1\n`)
+        repository
+        ->said([])
+        ->expect
+        ->toEqual((
+          Some(0),
+          `nothing was looked for: ${CheckSecrets_Files.noneIn(repository->top)}`,
+        ))
+      },
+    )
+    // A filter whose output is no text, as a tool that encrypts a file in the repository
+    // has it: what git stores of the env file begins with a NUL byte and has bytes that
+    // are no UTF-8 after it. On disk the file is plain.
+    let encrypted = () => {
+      let repository = repositoryFrom(~ignore="node_modules/\n", ~committed=[], ~written=[])
+      let clean = `${folder()}/clean`
+      clean->NodeJs.Fs.writeFileSync(
+        `#!/bin/sh\nprintf '\\000ENCRYPTED\\000'\nLC_ALL=C tr 'a-zA-Z0-9' '\\200-\\275'\n`->NodeJs.Buffer.fromString,
+      )
+      clean->TestLib_NodeJsGaps.Fs.chmodSync(0o755)
+      repository->git(["config", "filter.encrypted.clean", clean])
+      repository->write(".gitattributes", ".env filter=encrypted\n")
+      repository->write(".env", `KEY=${secret}\n`)
+      repository->git(["add", ".gitattributes", ".env"])
+      repository->git(["commit", "-q", "-m", "an env file, stored encrypted"])
+      repository
+    }
+    "answers no for an env file that git stores encrypted, plain on disk, when its value is not staged"->test(
+      () => {
+        let repository = encrypted()
+        repository->stage("config.js", `const key = "another";\n`)
+        repository
+        ->said([])
+        ->expect
+        ->toEqual((Some(0), "no: no value of .env (its changes) is in the staged changes"))
+      },
+    )
+    "finds the plain value of an env file that git stores encrypted"->test(() => {
+      let repository = encrypted()
+      repository->stage("config.js", `const key = "${secret}";\n`)
+      repository->answer([])->expect->toEqual((Some(1), "yes"))
+    })
+    // The commit that brings the encrypted file in: the last commit does not have it
+    // yet, and git stores it through a filter.
+    "goes on for an env file that is staged for its first commit and stored through such a filter"->test(
+      () => {
+        let repository = repositoryFrom(~ignore="node_modules/\n", ~committed=[], ~written=[])
+        let clean = `${folder()}/clean`
+        clean->NodeJs.Fs.writeFileSync(
+          `#!/bin/sh\nprintf '\\000ENCRYPTED\\000'\nLC_ALL=C tr 'a-zA-Z0-9' '\\200-\\275'\n`->NodeJs.Buffer.fromString,
+        )
+        clean->TestLib_NodeJsGaps.Fs.chmodSync(0o755)
+        repository->git(["config", "filter.encrypted.clean", clean])
+        repository->write(".gitattributes", ".env.production filter=encrypted\n")
+        repository->write(".env.production", `KEY=${secret}\n`)
+        repository->git(["add", ".gitattributes", ".env.production"])
+        repository
+        ->said([])
+        ->expect
+        ->toEqual((Some(0), "no: no value of .env.production is in the staged changes"))
+      },
+    )
+    // A staged version that is no UTF-8 text, that the last commit does not have and that
+    // no filter stores: a commit would take it, and its values cannot be told. The file
+    // on disk was saved as UTF-8, as the message about it said, and not staged again.
+    let stagedInLatin1 = () => {
+      let repository = repositoryFrom(~ignore=".env.local\n", ~committed=[], ~written=[])
+      repository->writeBytes(".env.local", latin1)
+      repository->git(["add", "-f", ".env.local"])
+      repository->write(".env.local", `KEY=made-up-s\u00e9cret-0123456789\n`)
+      repository
+    }
+    "exits 2 for an env file that is staged in another encoding, though it was saved as UTF-8 since"->test(
+      () => {
+        stagedInLatin1()
+        ->ended([], "the staged .env.local is not UTF-8 text: its line 1 has")
+        ->expect
+        ->toEqual((Some(2), false, true))
+      },
+    )
+    "answers once the file is staged again"->test(() => {
+      let repository = stagedInLatin1()
+      repository->git(["add", "-f", ".env.local"])
+      repository->answer([])->expect->toEqual((Some(1), "yes"))
+    })
+    // What is committed already is not a commit's to take: the run goes on.
+    "goes on when the last commit has that staged version"->test(() => {
+      let repository = stagedInLatin1()
+      repository->git(["commit", "-q", "-m", "an env file in Latin-1"])
+      repository->stage("config.js", `const key = "another";\n`)
+      repository
+      ->said([])
+      ->expect
+      ->toEqual((Some(0), "no: no value of .env.local is in the staged changes"))
+    })
+    "what git stores of that file is no UTF-8 text"->test(() => {
+      let result = NodeJs.ChildProcess.spawnSync(
+        "git",
+        ["cat-file", "blob", "HEAD:.env"],
+        {cwd: encrypted(), env: environment(folder())},
+      )
+      result.stdout->CheckSecrets_Values.textOf->Result.isError->expect->toBe(true)
+    })
+
+    // git checks a file out with other line ends than it stores (core.autocrlf, the eol
+    // attribute): a value of several lines of a committed env file is on disk with CRLF,
+    // and is the committed value all the same.
+    let cert = "CERT=\"made-up-line-one\nmade-up-line-two\"\nPORT=3000\n"
+    "takes a committed value of several lines that is on disk with CRLF line ends for the committed one"->test(
+      () => {
+        let repository = repositoryFrom(
+          ~ignore=".env.local\n",
+          ~committed=[(".env.development", cert)],
+          ~written=[(".env.development", cert->String.replaceAll("\n", "\r\n"))],
+        )
+        repository
+        ->said(["--tree"])
+        ->expect
+        ->toEqual((
+          Some(0),
+          `nothing was looked for: ${CheckSecrets_Files.noneIn(repository->top)}`,
+        ))
+      },
+    )
+    "leaves it out of a git-ignored env file that repeats it with CRLF line ends"->test(() => {
+      let repository = repositoryFrom(
+        ~ignore=".env.local\n",
+        ~committed=[(".env.development", cert)],
+        ~written=[(".env.local", "CERT=\"made-up-line-one\r\nmade-up-line-two\"\r\n")],
+      )
+      repository->stage("cert.pem", "made-up-line-one\nmade-up-line-two\n")
+      repository
+      ->said([])
+      ->expect
+      ->toEqual((
+        Some(0),
+        "nothing was looked for: there is no value of 8 characters or more in .env.local that is not committed in an env file",
+      ))
+    })
+    // A line that goes on in the next after a backslash: with CRLF on disk it is the
+    // same value to a shell.
+    "takes a committed value that goes on after a backslash, on disk with CRLF, for the committed one"->test(
+      () => {
+        let continued = "KEY=made-up-first-\\\nhalf-and-second\n"
+        let repository = repositoryFrom(
+          ~ignore=".env.local\n",
+          ~committed=[(".env.development", continued)],
+          ~written=[(".env.development", continued->String.replaceAll("\n", "\r\n"))],
+        )
+        repository
+        ->said(["--tree"])
+        ->expect
+        ->toEqual((
+          Some(0),
+          `nothing was looked for: ${CheckSecrets_Files.noneIn(repository->top)}`,
+        ))
+      },
+    )
+
+    // A value that an env file committed on purpose has is published, in whichever reading
+    // it has it: the part of a line that a shell takes for a value of its own is in the
+    // repository with the line.
+    "leaves out of a git-ignored env file a value that a committed one has as a shell reads it"->test(
+      () => {
+        let repository = repositoryFrom(
+          ~ignore=".env.local\n",
+          ~committed=[(".env.development", `SETTINGS=first=1; NAME=${known}\n`)],
+          ~written=[(".env.local", `NAME=${known}\n`)],
+        )
+        repository
+        ->said([])
+        ->expect
+        ->toEqual((
+          Some(0),
+          "nothing was looked for: there is no value of 8 characters or more in .env.local that is not committed in an env file",
+        ))
+      },
+    )
+  },
+)

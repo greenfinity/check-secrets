@@ -15,10 +15,26 @@ module Util = {
   @module("node:util") external parseEnv: string => dict<string> = "parseEnv"
 }
 
+module Buffer = {
+  // Whether these bytes are valid UTF-8, all of them. rescript-nodejs has no binding of it.
+  @module("node:buffer") external isUtf8: NodeJs.Buffer.t => bool = "isUtf8"
+}
+
 module Fs = {
-  // The path of a file or folder with every link on the way to it followed: two paths of
-  // one folder give the same. rescript-nodejs has no binding of it.
+  // A file read by a path given as bytes: a file's name is bytes for the system, and not
+  // always valid UTF-8. rescript-nodejs' readFileSync takes the path as a string only.
+  @module("node:fs") external readFileAtSync: NodeJs.Buffer.t => NodeJs.Buffer.t = "readFileSync"
+
+  // The path of a file or folder with every link on the way to it followed: two paths
+  // name one file or folder when this is the same for both. rescript-nodejs has no
+  // binding of it.
   @module("node:fs") external realpathSync: string => string = "realpathSync"
+}
+
+module Os = {
+  // The system's empty file, the null device: /dev/null, or its like on Windows.
+  // rescript-nodejs has no binding of it.
+  @module("node:os") external devNull: string = "devNull"
 }
 
 module Error = {
@@ -50,7 +66,7 @@ module ChildProcess = {
   // A command whose output arrives piece by piece. rescript-nodejs types `stdio` as one
   // string for the three streams; here each has its own. The events of the child and of
   // its streams are rescript-nodejs' (NodeJs.ChildProcess.onClose, NodeJs.Stream).
-  type spawnOptions = {cwd: string, stdio: array<string>, env?: dict<string>}
+  type spawnOptions = {cwd: string, stdio: array<string>, env: dict<string>}
   @module("node:child_process")
   external spawn: (string, array<string>, spawnOptions) => NodeJs.ChildProcess.t = "spawn"
 }
