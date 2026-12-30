@@ -1126,6 +1126,40 @@ is "commit with a value behind a replace ref: not pushed" "" "$(on_remote refs/h
 git replace -d "${with_value}" > /dev/null
 git reset -q --hard
 
+# A file of grafts gives commits other parents than they have, for git's own
+# commands. The check reads the commits without it, and so are the commits
+# of a push told: with it, a commit was listed without the one below it,
+# and read alone, against the parents it has. Here the branch and main are
+# on the remote, neither holds the other, and the graft makes the last
+# commit of the branch a merge of the two: the commit below it, with the
+# value, is in the push all the same. (git itself packs a push by the file
+# of grafts, and the remote then refuses it for the commit that is missing:
+# what is tried here is the answer of the hook, which comes before that.)
+git checkout -q -b grafted main
+change docs/setup.md "grafted, first"
+unhooked push -q origin grafted 2> /dev/null || exit 2
+pushed="$(head_of)"
+git checkout -q main
+change README.md "main, beside the grafted branch"
+unhooked push -q origin main 2> /dev/null || exit 2
+git checkout -q grafted
+leak docs/setup.md "grafted, the value"
+printf 'another file\n' > docs/another.md
+git add docs/another.md
+unhooked commit -q -m "grafted, third" || exit 2
+mkdir -p .git/info
+printf '%s %s %s\n' "$(head_of)" "${pushed}" "$(head_of main)" > .git/info/grafts
+run git push origin grafted
+is "commit with a value below a commit that a file of grafts gives other parents: the push is refused" 1 "${status}"
+has "commit with a value below a grafted commit: both commits are told, as they are" "${out}" "refs/heads/grafted to refs/heads/grafted: 2 commit(s) that origin does not have"
+has "commit with a value below a grafted commit: the answer" "${out}" "yes: a value of ${env_file} is in the 2 commits of"
+# (The push itself says its word of the repository's file of grafts, before
+# the hook runs.)
+lacks "commit with a value below a grafted commit: git says no word of the empty file of grafts the command names" "${out#*check-secrets-hook: asking origin}" "info/grafts is deprecated"
+is "commit with a value below a grafted commit: the remote keeps what it had" "${pushed}" "$(on_remote refs/heads/grafted)"
+rm .git/info/grafts
+git checkout -q -f main
+
 # Three settings of git's configuration that show less of a commit.
 git checkout -q -b in-a-message main
 printf 'a line\n' >> README.md
