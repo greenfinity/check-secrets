@@ -1579,6 +1579,78 @@ has "linked worktree with an install from before the command for hooks: says whi
 lacks "linked worktree with an install from before the command for hooks: not said to have none" "${out}" "this worktree has no check-secrets installed"
 cd "${repo}" || exit 2
 
+# --- what the check answers of other env files, and the status of a "no" ---------
+
+# The check finds a value of several lines in a change, and one that begins
+# with a "#"; and of an env file that is no UTF-8 text it says that it could
+# not look. Through the hook each of these refuses, and the status the block
+# asks for as a "no" comes after a "no" of the check, and after nothing
+# else.
+new_repo answers
+unhooked push -q origin main 2> /dev/null || exit 2
+in_place="${repo}/web/node_modules/.bin/check-secrets-hook"
+several='-----BEGIN MADE UP-----
+made-up-line-one-0123456789
+made-up-line-two-9876543210
+-----END MADE UP-----'
+printf 'MADE_UP_SEVERAL="%s"\nMADE_UP_HASHED=#made-up-0123456789-after-a-hash\n' "${several}" > "${repo}/${env_file}"
+before="$(head_of)"
+
+printf 'harmless\n' >> README.md
+git add README.md
+run "${in_place}" --no-as 21 --staged
+is "an env file with a value of several lines and one that begins with a #, clean staged changes: the status of a no" 21 "${status}"
+has "an env file with such values, clean staged changes: the no of the check" "${out}" "no: no value of ${env_file} is in the staged changes"
+git reset -q
+git checkout -q -- README.md
+
+printf 'the key:\n%s\n' "${several}" >> docs/setup.md
+git add docs/setup.md
+run "${in_place}" --no-as 21 --staged
+is "a value of several lines in the staged changes: the command ends with 1, not with the status of a no" 1 "${status}"
+run git commit -m "a value of several lines"
+is "a value of several lines in the staged changes: the commit is refused" 1 "${status}"
+has "a value of several lines in the staged changes: the answer of the check" "${out}" "yes: a value of ${env_file} is in the staged changes"
+is "a value of several lines in the staged changes: no commit" "${before}" "$(head_of)"
+git checkout -q -b several
+unhooked commit -q -m "several, the value of several lines" || exit 2
+run git push origin several
+is "a value of several lines in a commit: the push is refused" 1 "${status}"
+has "a value of several lines in a commit: the answer of the check" "${out}" "yes: a value of ${env_file} is in the 1 commit of"
+is "a value of several lines in a commit: nothing pushed" "" "$(on_remote refs/heads/several)"
+git checkout -q main
+
+printf 'hashed: #made-up-0123456789-after-a-hash\n' >> docs/setup.md
+git add docs/setup.md
+run "${in_place}" --no-as 21 --staged
+is "a value that begins with a # in the staged changes: the command ends with 1" 1 "${status}"
+run git commit -m "a value that begins with a #"
+is "a value that begins with a # in the staged changes: the commit is refused" 1 "${status}"
+has "a value that begins with a # in the staged changes: the answer of the check" "${out}" "yes: a value of ${env_file} is in the staged changes"
+is "a value that begins with a # in the staged changes: no commit" "${before}" "$(head_of)"
+git reset -q
+git checkout -q -- docs/setup.md
+
+# An env file in another encoding: its values cannot be told, and that is no
+# "no", for a commit that holds nothing of it either.
+printf 'MADE_UP_KEY=made-up-caf\351-0123456789\n' > "${repo}/${env_file}"
+printf 'harmless\n' >> README.md
+git add README.md
+run "${in_place}" --no-as 21 --staged
+is "an env file that is no UTF-8 text, clean staged changes: the command ends with 2, not with the status of a no" 2 "${status}"
+has "an env file that is no UTF-8 text: the check says that it could not look, and names the file" "${out}" "check-secrets: could not look:"
+has "an env file that is no UTF-8 text: the file is named" "${out}" "${env_file}"
+run git commit -m "clean, beside an env file in another encoding"
+is "an env file that is no UTF-8 text: the commit is refused" 1 "${status}"
+has "an env file that is no UTF-8 text: refused as a check that did not answer" "${out}" "check-secrets-hook: the commit is refused: check-secrets did not answer"
+is "an env file that is no UTF-8 text: no commit" "${before}" "$(head_of)"
+git checkout -q -b beside-it
+unhooked commit -q -m "beside it, clean" || exit 2
+run git push origin beside-it
+is "an env file that is no UTF-8 text: the push is refused" 1 "${status}"
+has "an env file that is no UTF-8 text: the push is refused as a check that did not answer" "${out}" "check-secrets-hook: the push is refused: check-secrets did not answer"
+is "an env file that is no UTF-8 text: nothing pushed" "" "$(on_remote refs/heads/beside-it)"
+
 # --- the script by itself -------------------------------------------------------
 
 run "${repo}/web/node_modules/.bin/check-secrets-hook"
