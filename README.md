@@ -251,7 +251,7 @@ The hooks need what the check needs, Node 22 or later and git, and bash, 3.2 or 
 - **pre-commit** runs `check-secrets-hook --staged`, which asks the check about the staged changes, as `check-secrets` without an argument does. A step of the hook that writes the index, a formatter, stands before it: what is checked is the index as the commit takes it.
 - **pre-push** runs `check-secrets-hook --pushed <remote> <url> <lines>`, which asks the check about the commits the push would publish: their changes and their messages, as `check-secrets --commits` does. The remote's name and URL are the two arguments git gives the hook; the lines git gives it on the standard input, one for each ref of the push, go to the command's standard input, and `<lines>` says how many they are, so that lines which did not arrive are told from a push without any. It reads the commits however they were made, so it reads what git runs no pre-commit hook for: the commits of a rebase, a cherry-pick, a revert, a merge, a commit made with `--no-verify`.
 
-Before the mode the command takes what the project knows, which changes the words of its messages and nothing else: `--in <folder>`, the folder of the project's package.json below the top of the repository; `--node-hint <command>`, what a person runs there to have the project's node on the PATH (`nvm use`); `--install-hint <command>`, what a person runs there to install the packages (`yarn install`).
+Before the mode the command takes what the project knows, which changes the words of its messages and nothing else: `--in <folder>`, the folder of the project's package.json below the top of the repository; `--node-hint <command>`, what a person runs there to have the project's node on the PATH (`nvm use`); `--install-hint <command>`, what a person runs there to install the packages (`yarn install`). One more option is the hook file's own: `--no-as <status>`, a number from 3 to 125, is the status the command ends with for a "no", in the place of 0. 0 is what a file that did nothing ends with too: an empty file in the place of the command, a copy of it that was cut off (an install that stopped halfway). A hook file that took 0 for a "no" would let a commit through on that. The block the installer writes asks for a status of its own, 21, and takes nothing else for a "no": any other status refuses, and 0 as well.
 
 **A commit or a push goes through on a "no" only**, or when nothing was looked for (a clone without env files). The command exits with 0 then, with 1 for a "yes" and with 2 when there was no answer.
 
@@ -315,24 +315,35 @@ All of a commit is read: git is told, for the check, not to follow replace refs 
 
 The hooks of a repository are run in its linked worktrees too. There git tells a hook where the repository is in the hook's environment (`GIT_DIR`, `GIT_INDEX_FILE`), and the check goes by that for what is staged, finds the top of the linked worktree, and reads the main worktree's env files as well as its own.
 
-The command is looked for by the hook file, since a hook has to find the package before it can run anything of it: in the worktree's own `node_modules` first, under `node_modules/.bin/check-secrets-hook`. A linked worktree that has none uses the main worktree's copy, and says so in a line: every commit and every push needs the check, also in a worktree that only holds documents and never needed an install, and the values looked for are the main worktree's own. A worktree that has its own copy always uses it, so a branch that changes the version of the package is checked by the version it asks for. With no copy in either place the commit or the push is refused, also a push that publishes nothing.
+The command is looked for by the hook file, since a hook has to find the package before it can run anything of it: in the worktree's own `node_modules` first, under `node_modules/.bin/check-secrets-hook`. A linked worktree that has no such command there uses the main worktree's copy, and says in a line which of two cases it is: nothing is installed in the worktree, or what is installed there is a version of the package from before the command for hooks. The reasons for the other copy: every commit and every push needs the check, also in a worktree that only holds documents and never needed an install, and the values looked for are the main worktree's own. A worktree that has the command in its own `node_modules` always uses that one, so a branch that changes the version of the package is checked by the version it asks for; one whose install is older than the branch runs the main worktree's until the packages are installed in it again. With no copy in either place the commit or the push is refused, also a push that publishes nothing.
 
 ### The installer
 
 `check-secrets install-hooks` is run in the folder of the project's package.json, the one whose `node_modules` has the package.
 
-1. **It finds the folder of the hooks** from `core.hooksPath`. When that is not set, it stops and says so: git's own folder, `.git/hooks`, is not committed, and a hook there would protect one clone only. It stops as well when the setting names a folder that is not among the repository's files. `--hooks-dir <folder>` names the folder, from where the command is run, whatever the setting says.
+1. **It finds the folder of the hooks** from `core.hooksPath`. When that is not set, it stops and says so: git's own folder, `.git/hooks`, is not committed, and a hook there would protect one clone only. It stops as well when the setting names a folder that is not among the repository's files, or one git ignores there (the folder a tool that manages hooks makes for itself): its files could not be committed either. A path is taken for the folder it leads to, whatever links are on the way. `--hooks-dir <folder>` names the folder, from where the command is run, whatever the setting says, and is taken as it is named. The top of the repository is found as the check finds it, also when the command is run by a git hook, in a linked worktree, from a folder below the top.
 2. **It writes its block into `pre-commit` and `pre-push`**, between two marker lines, `# >>> check-secrets >>>` and `# <<< check-secrets <<<`:
-   - *no file:* it makes the file, the frame with the block. The frame sets `status=0` at its top and ends with `exit "${status}"`; each step is a block between two marker lines, and a step that refuses sets `status=1`, so that one attempt shows every refusal. The frame of `pre-push` reads the lines git gives for the refs of the push, once, into `refs` and `ref_count`: a standard input can be read once, and every step that needs the lines gets them from there;
-   - *the block is there:* it writes again what is between the two marker lines, and touches nothing else, no other step's block;
-   - *the frame is there without the block:* it puts the block before the frame's last line, after the steps the file has. A `pre-push` file gets it only when it reads the lines of the push as the frame does: the block reads no standard input itself, which a step before it may have read to its end, and refuses a push whose lines were not read;
-   - *a file of another shape* (one that ends in `exec`, the file of a tool that manages hooks, marker lines that are no pair) is left as it is: where the block goes in it is not guessed at. The block is printed, with where to paste it.
+   - *no file:* it makes the file, the frame with the block. The frame sets `status=0` at its top and ends with `exit "${status}"`; each step is a block between two marker lines, and a step that refuses sets `status=1`, so that one attempt shows every refusal. The frame of `pre-push` reads the lines git gives for the refs of the push, once, into `refs` and `ref_count`: a standard input can be read once, and every step that needs the lines gets them from there. A standard input that is not there, or that gives an error when it is read (`read` ends with the same status then as at the end of the lines, so the frame takes down what `read` says), is not "no refs": the push is refused;
+   - *the block is there, in a file of the frame:* it writes again what is between the two marker lines, and touches nothing else, no other step's block;
+   - *the frame is there without the block:* it puts the block before the frame's last line, after the steps the file has;
+   - *a file of another shape* is left as it is: where the block goes in it, or whether the block that is in it is reached, is not guessed at. The block is printed, with where to paste it, and the reason is said, with the number of the line it is about.
+
+   **What a file of the frame is**, with the block or without it, is read from its text, and where the text cannot tell, the file is of another shape:
+   - one line `status=0`, with nothing above it but comments and empty lines, and above the block;
+   - the last line that is not empty is `exit "${status}"` (or the same without the quotes or the braces), below the block;
+   - in `pre-push`, the lines that read the refs of the push, as the frame of this version has them, right below `status=0` and above the block: the block reads no standard input itself, and refuses a push whose lines were not read;
+   - outside the block and those lines, no line that is not a comment has a word that can end the hook or hand it over before its last line (`exit`, `exec`, `return`, `eval`, `source` or `.`, `trap`, `kill`), a here-document (which can take the lines below it for its text), anything that sets `status` but `status=1`, or, in `pre-push`, anything that sets `refs` or `ref_count`. The words are looked for wherever they stand in such a line, in a string as well: what they do there is not read. A name that only has one of them in it (`tools/exec-step`) is none;
+   - the line above the block does not end with a backslash;
+   - bash reads what stands above the block as whole commands, and what stands above the last line as well (`bash -n`, which runs nothing): neither is inside something that is opened above it and closed below, an `if`, a function, a quote.
+
+   So a step of the project's may be any commands that keep to this, conditions and loops among them, above the block or below it. What the text does not show is not seen: a command of the project's that ends the hook by other means.
 3. **It fills in the project's values:** the folder it was run in, from the top of the repository; what a person runs for the project's node, `nvm use` where an `.nvmrc` is; what a person runs for its packages, by the lock file that is there (`yarn install`, `pnpm install`, `npm install`, `bun install`; `npm install` where there is none). Each is looked for in the folder it was run in and in those above it, up to the top. They are the words of the hook's messages, and decide nothing.
-4. **It prints one line for each file:** `created`, `updated`, `unchanged`, or `to be pasted by hand`. A file that git could not run is made executable. It exits with 0 when both files have the block, with 1 when one is to be pasted by hand, and with 2 when it could do nothing, with the reason.
+4. **It prints one line for each file:** `created`, `updated`, `unchanged`, or `to be pasted by hand`; of a file that has the block where the hook may not reach it, that this is so, and why. A file that git could not run is made executable. It exits with 0 when both files have the block where it does its work, with 1 when one has not, and with 2 when it could do nothing, with the reason.
+5. **What it does not write, it does not change.** A hook file is handled as its bytes: a line of the project's that is no UTF-8 comes out as it went in. The new file is written beside the old one and then takes its name, with its mode: a write that stops halfway (a full disk, a limit) leaves the hook that was there, whole.
 
 It does not commit, does not set `core.hooksPath`, and does not touch a project's CI. A second run changes nothing. After an upgrade of the package it is run again: what a new version writes otherwise is then written, and nothing else is.
 
-`check-secrets install-hooks --check` changes nothing, and answers whether the two files have the block this version writes for this project, and can be run: exit 0, or 1 with the file that has not. It is for a project's CI, where it keeps the committed hook files in step with the installed version. A runner's clone has no `core.hooksPath`, so the folder is named there:
+`check-secrets install-hooks --check` changes nothing, and answers whether the two files have the block this version writes for this project, in a file of the frame as it is said above, and can be run: exit 0, or 1 with the file that has not, and why. A block that is there word for word is not enough for a 0: a file whose last line is no longer the exit with the status, one whose block was put inside a condition, a `pre-push` that no longer reads the lines of the push, is answered 1. It is for a project's CI, where it keeps the committed hook files in step with the installed version. A runner's clone has no `core.hooksPath`, so the folder is named there:
 
 ```sh
 yarn check-secrets install-hooks --check --hooks-dir .githooks
@@ -379,8 +390,9 @@ check_secrets_node=''
 check_secrets_install='npm install'
 # The command is looked for here and not by the package: a hook has to find
 # the package before it can run anything of it. In this worktree's own
-# node_modules first; a linked worktree that has none uses the main
-# worktree's, and says so. With neither, the commit is refused.
+# node_modules first; a linked worktree that has no such command there (no
+# packages installed, or a version from before it) uses the main worktree's,
+# and says which of the two it is. With neither, the commit is refused.
 check_secrets_below="${check_secrets_folder:+/${check_secrets_folder}}"
 check_secrets_command='node_modules/.bin/check-secrets-hook'
 check_secrets_top="$(git rev-parse --show-toplevel 2> /dev/null)"
@@ -391,17 +403,34 @@ if [ -n "${check_secrets_top}" ] && [ -f "${check_secrets_top}${check_secrets_be
   check_secrets_hook="${check_secrets_top}${check_secrets_below}/${check_secrets_command}"
 elif [ -n "${check_secrets_main}" ] && [ -f "${check_secrets_main}${check_secrets_below}/${check_secrets_command}" ]; then
   check_secrets_hook="${check_secrets_main}${check_secrets_below}/${check_secrets_command}"
-  echo "check-secrets-hook: this worktree has no check-secrets installed: using the one of the main worktree (${check_secrets_main}${check_secrets_below}/node_modules)" >&2
+  if [ -n "${check_secrets_top}" ] && [ -e "${check_secrets_top}${check_secrets_below}/node_modules/.bin/check-secrets" ]; then
+    echo "check-secrets-hook: this worktree's check-secrets is a version from before the command for hooks: using the one of the main worktree (${check_secrets_main}${check_secrets_below}/node_modules)" >&2
+  else
+    echo "check-secrets-hook: this worktree has no check-secrets installed: using the one of the main worktree (${check_secrets_main}${check_secrets_below}/node_modules)" >&2
+  fi
 fi
+check_secrets_where="${check_secrets_folder:+ in ${check_secrets_folder}/}"
+check_secrets_first="${check_secrets_node:+${check_secrets_node} && }"
+check_secrets_named="${check_secrets_node:+\`${check_secrets_node}\`, }"
+check_secrets_reason=''
 if [ -n "${check_secrets_hook}" ]; then
-  "${check_secrets_hook}" --in "${check_secrets_folder}" --node-hint "${check_secrets_node}" --install-hint "${check_secrets_install}" --staged || status=1
+  # A "no" is the status asked for with --no-as, which only the command, run
+  # to its end, gives. 0 is no answer: an empty file in the place of the
+  # command ends with it, and so does a copy of it that was cut off.
+  check_secrets_answer=0
+  "${check_secrets_hook}" --in "${check_secrets_folder}" --node-hint "${check_secrets_node}" --install-hint "${check_secrets_install}" --no-as 21 --staged || check_secrets_answer=$?
+  case "${check_secrets_answer}" in
+    21) ;;
+    1 | 2) status=1 ;;
+    *) check_secrets_reason="${check_secrets_hook} ended with ${check_secrets_answer}, which is no answer of the command for hooks: the file is not that command, or not all of it (an install that is not whole). Run \`${check_secrets_first}${check_secrets_install}\`${check_secrets_where}." ;;
+  esac
 else
-  check_secrets_where="${check_secrets_folder:+ in ${check_secrets_folder}/}"
   check_secrets_there="${check_secrets_main:+, nor in ${check_secrets_main}${check_secrets_below} (the main worktree)}"
-  check_secrets_first="${check_secrets_node:+${check_secrets_node} && }"
-  check_secrets_named="${check_secrets_node:+\`${check_secrets_node}\`, }"
+  check_secrets_reason="check-secrets is not installed: there is no ${check_secrets_command} in ${check_secrets_top:-a worktree that git does not name}${check_secrets_below}${check_secrets_there}. Run \`${check_secrets_first}${check_secrets_install}\`${check_secrets_where}."
+fi
+if [ -n "${check_secrets_reason}" ]; then
   printf '%s\n' \
-    "check-secrets-hook: check-secrets is not installed: there is no ${check_secrets_command} in ${check_secrets_top:-a worktree that git does not name}${check_secrets_below}${check_secrets_there}. Run \`${check_secrets_first}${check_secrets_install}\`${check_secrets_where}." \
+    "check-secrets-hook: ${check_secrets_reason}" \
     "check-secrets-hook: the commit is refused: check-secrets did not answer (the reason is above). A commit goes through only when the check ran and said \"no\"." \
     "  - Where the reason says what to run (${check_secrets_named}\`${check_secrets_install}\`${check_secrets_where}), run it and try again." \
     "  - Otherwise an agent stops and reports the reason. It does not use --no-verify here either." >&2
@@ -427,7 +456,8 @@ exit "${status}"
 # their number in `ref_count`, and a step that needs them gets them on its
 # own standard input. They are read with the shell's own `read`: no command
 # and no temporary file whose failure would look like a push without refs.
-# A standard input that is not there is not "no refs": the push is refused.
+# A standard input that is not there, or that cannot be read, is not "no
+# refs": the push is refused.
 #
 # Adding a step: a new block before the last line, with nothing shared with
 # the other blocks except `status`, `refs` and `ref_count`. No `exec` and no
@@ -435,18 +465,46 @@ exit "${status}"
 
 status=0
 refs=""
-ref_count=0
+ref_count=""
+ref_said=""
 if { exec 3<&0; } 2> /dev/null; then
-  while IFS= read -r ref_line <&3 || [ -n "${ref_line}" ]; do
-    [ -n "${ref_line}" ] || continue
-    refs="${refs}${ref_line}
+  # `read` ends with 1 at the end of the lines and with 1 when it could not
+  # read, so what it says of a failure is the one sign of it. The lines are
+  # read where that can be taken down, and three things come back, a NUL
+  # after each: what was said, the lines, their number.
+  {
+    IFS= read -r -d '' ref_said
+    IFS= read -r -d '' refs
+    IFS= read -r -d '' ref_count
+  } < <(
+    {
+      ref_count=0
+      while IFS= read -r ref_line <&3 || [ -n "${ref_line}" ]; do
+        [ -n "${ref_line}" ] || continue
+        refs="${refs}${ref_line}
 "
-    ref_count=$((ref_count + 1))
-  done
+        ref_count=$((ref_count + 1))
+      done
+      printf '\0%s\0%s\0' "${refs}" "${ref_count}" >&2
+    } 2>&1
+  )
   exec 3<&-
+  if [ -n "${ref_said}" ]; then
+    printf '%s' "${ref_said}" >&2
+    ref_count=""
+  fi
+  case "${ref_count}" in
+    '' | *[!0-9]*)
+      echo "pre-push: the lines git gives for the refs of the push could not be read (the standard input gave an error, or nothing came back of the reading): the push is refused" >&2
+      status=1
+      refs=""
+      ref_count=0
+      ;;
+  esac
 else
   echo "pre-push: the lines git gives for the refs of the push could not be read (no standard input): the push is refused" >&2
   status=1
+  ref_count=0
 fi
 
 # >>> check-secrets >>>
@@ -480,8 +538,9 @@ check_secrets_node=''
 check_secrets_install='npm install'
 # The command is looked for here and not by the package: a hook has to find
 # the package before it can run anything of it. In this worktree's own
-# node_modules first; a linked worktree that has none uses the main
-# worktree's, and says so. With neither, the push is refused.
+# node_modules first; a linked worktree that has no such command there (no
+# packages installed, or a version from before it) uses the main worktree's,
+# and says which of the two it is. With neither, the push is refused.
 check_secrets_below="${check_secrets_folder:+/${check_secrets_folder}}"
 check_secrets_command='node_modules/.bin/check-secrets-hook'
 check_secrets_top="$(git rev-parse --show-toplevel 2> /dev/null)"
@@ -492,20 +551,37 @@ if [ -n "${check_secrets_top}" ] && [ -f "${check_secrets_top}${check_secrets_be
   check_secrets_hook="${check_secrets_top}${check_secrets_below}/${check_secrets_command}"
 elif [ -n "${check_secrets_main}" ] && [ -f "${check_secrets_main}${check_secrets_below}/${check_secrets_command}" ]; then
   check_secrets_hook="${check_secrets_main}${check_secrets_below}/${check_secrets_command}"
-  echo "check-secrets-hook: this worktree has no check-secrets installed: using the one of the main worktree (${check_secrets_main}${check_secrets_below}/node_modules)" >&2
+  if [ -n "${check_secrets_top}" ] && [ -e "${check_secrets_top}${check_secrets_below}/node_modules/.bin/check-secrets" ]; then
+    echo "check-secrets-hook: this worktree's check-secrets is a version from before the command for hooks: using the one of the main worktree (${check_secrets_main}${check_secrets_below}/node_modules)" >&2
+  else
+    echo "check-secrets-hook: this worktree has no check-secrets installed: using the one of the main worktree (${check_secrets_main}${check_secrets_below}/node_modules)" >&2
+  fi
 fi
+check_secrets_where="${check_secrets_folder:+ in ${check_secrets_folder}/}"
+check_secrets_first="${check_secrets_node:+${check_secrets_node} && }"
+check_secrets_named="${check_secrets_node:+\`${check_secrets_node}\`, }"
+check_secrets_reason=''
 if [ "${ref_count+read}" != 'read' ]; then
   echo "check-secrets-hook: the push is refused: the lines git gives for the refs of the push were not read before this step. The hook reads them once, into \`refs\` and \`ref_count\`, before its steps (the README of @greenfinity/check-secrets, \"Hooks\")." >&2
   status=1
 elif [ -n "${check_secrets_hook}" ]; then
-  printf '%s' "${refs-}" | "${check_secrets_hook}" --in "${check_secrets_folder}" --node-hint "${check_secrets_node}" --install-hint "${check_secrets_install}" --pushed "${1:-}" "${2:-}" "${ref_count}" || status=1
+  # A "no" is the status asked for with --no-as, which only the command, run
+  # to its end, gives. 0 is no answer: an empty file in the place of the
+  # command ends with it, and so does a copy of it that was cut off.
+  check_secrets_answer=0
+  printf '%s' "${refs-}" | "${check_secrets_hook}" --in "${check_secrets_folder}" --node-hint "${check_secrets_node}" --install-hint "${check_secrets_install}" --no-as 21 --pushed "${1:-}" "${2:-}" "${ref_count}" || check_secrets_answer=$?
+  case "${check_secrets_answer}" in
+    21) ;;
+    1 | 2) status=1 ;;
+    *) check_secrets_reason="${check_secrets_hook} ended with ${check_secrets_answer}, which is no answer of the command for hooks: the file is not that command, or not all of it (an install that is not whole). Run \`${check_secrets_first}${check_secrets_install}\`${check_secrets_where}." ;;
+  esac
 else
-  check_secrets_where="${check_secrets_folder:+ in ${check_secrets_folder}/}"
   check_secrets_there="${check_secrets_main:+, nor in ${check_secrets_main}${check_secrets_below} (the main worktree)}"
-  check_secrets_first="${check_secrets_node:+${check_secrets_node} && }"
-  check_secrets_named="${check_secrets_node:+\`${check_secrets_node}\`, }"
+  check_secrets_reason="check-secrets is not installed: there is no ${check_secrets_command} in ${check_secrets_top:-a worktree that git does not name}${check_secrets_below}${check_secrets_there}. Run \`${check_secrets_first}${check_secrets_install}\`${check_secrets_where}."
+fi
+if [ -n "${check_secrets_reason}" ]; then
   printf '%s\n' \
-    "check-secrets-hook: check-secrets is not installed: there is no ${check_secrets_command} in ${check_secrets_top:-a worktree that git does not name}${check_secrets_below}${check_secrets_there}. Run \`${check_secrets_first}${check_secrets_install}\`${check_secrets_where}." \
+    "check-secrets-hook: ${check_secrets_reason}" \
     "check-secrets-hook: the push is refused: check-secrets did not answer (the reason is above). A push goes through only when the check ran and said \"no\"." \
     "  - Where the reason says what to run (${check_secrets_named}\`${check_secrets_install}\`${check_secrets_where}), run it and try again." \
     "  - Otherwise an agent stops and reports the reason. It does not use --no-verify here either." >&2

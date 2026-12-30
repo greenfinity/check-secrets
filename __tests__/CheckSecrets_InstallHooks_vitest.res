@@ -267,7 +267,7 @@ let reason = ((outcome: CheckSecrets_InstallHooks.outcome, _)) =>
     ->toEqual((
       NotInPlace,
       [
-        ".githooks/pre-commit: to be pasted by hand: it is not of the shape the block is put into: one line `status=0` near its top, and `exit \"${status}\"` as its last line. Where the block goes in such a file is not guessed at. It belongs at the top level of the file (in no function, and before anything that ends the hook: an `exec`, an `exit`), where `status` is what the hook exits with. A file of the shape the block is put into, with the block:",
+        ".githooks/pre-commit: to be pasted by hand: it is not of the shape the block is put into: one line `status=0` at its top, with nothing but comments above it, and `exit \"${status}\"` as its last line. Where the block goes in such a file is not guessed at. It belongs at the top level of the file (in no function, and before anything that ends the hook: an `exec`, an `exit`), where `status` is what the hook exits with. A file of the shape the block is put into, with the block:",
         ".githooks/pre-push: created",
       ],
       "#!/bin/sh\nexec a-tool run pre-commit\n",
@@ -290,6 +290,253 @@ let reason = ((outcome: CheckSecrets_InstallHooks.outcome, _)) =>
     ->toBe(true)
   })
 })
+
+// The installer and --check go by more than the block: by whether the hook reaches it,
+// and exits with its status, as far as the text of the file tells.
+"check-secrets install-hooks, a hook file that has the block and may not reach it"->describe(() => {
+  let said = "the block is there, and the text of the file does not tell that the hook reaches it and exits with its status: "
+  [
+    (
+      "whose last line is no longer the exit with the status",
+      "pre-commit",
+      text => text->String.replace("\nexit \"${status}\"\n", "\necho done\n"),
+    ),
+    (
+      "whose block was put inside a condition that is never true",
+      "pre-commit",
+      text =>
+        text
+        ->String.replace(
+          `\n${CheckSecrets_HookFiles.first}\n`,
+          `\nif false; then\n${CheckSecrets_HookFiles.first}\n`,
+        )
+        ->String.replace(
+          `\n${CheckSecrets_HookFiles.last}\n`,
+          `\n${CheckSecrets_HookFiles.last}\nfi\n`,
+        ),
+    ),
+    (
+      "with an exit above the block",
+      "pre-commit",
+      text => text->String.replace("\nstatus=0\n", "\nstatus=0\n[ -z \"${SKIP:-}\" ] || exit 0\n"),
+    ),
+    (
+      "whose lines of the push are read from elsewhere, so that there are never any",
+      "pre-push",
+      text => text->String.replace("exec 3<&0;", "exec 3< /dev/null;"),
+    ),
+  ]->Array.forEach(((what, name, change)) =>
+    `a ${name} ${what}: --check says no, a second run does not say "unchanged", and the file is left as it is`->test(
+      () => {
+        let repository = emptyRepository()
+        repository->installHooks([])->ignore
+        let changed = repository->textOf(`.githooks/${name}`)->change
+        repository->write(`.githooks/${name}`, changed)
+        let line = ((_, lines)) =>
+          lines
+          ->Array.find(line => line->String.startsWith(`.githooks/${name}: `))
+          ->Option.mapOr(false, line => line->String.startsWith(`.githooks/${name}: ${said}`))
+        let checked = repository->installHooks(["--check"])
+        let again = repository->installHooks([])
+        (
+          checked->Pair.first,
+          checked->line,
+          again->Pair.first,
+          again->line,
+          repository->textOf(`.githooks/${name}`) == changed,
+        )
+        ->expect
+        ->toEqual((NotInPlace, true, NotInPlace, true, true))
+      },
+    )
+  )
+  "a file without the block, with an exit between its first line and its last, gets no block"->test(
+    () => {
+      let repository = emptyRepository()
+      let file = "#!/bin/sh\nstatus=0\nif [ -n \"${SKIP:-}\" ]; then exit 0; fi\nexit \"$status\"\n"
+      repository->write(".githooks/pre-commit", file)
+      let (outcome, lines) = repository->installHooks([])
+      (
+        outcome,
+        lines
+        ->Array.get(0)
+        ->Option.getOr("")
+        ->String.startsWith(
+          ".githooks/pre-commit: to be pasted by hand: line 3 has a word that can end the hook",
+        ),
+        repository->textOf(".githooks/pre-commit") == file,
+        repository->installHooks(["--check"])->Pair.first,
+      )
+      ->expect
+      ->toEqual((NotInPlace, true, true, NotInPlace))
+    },
+  )
+})
+
+// A hook file is the project's: what the installer does not write, it does not change,
+// not by a byte, and it never leaves a part of a file in the place of a whole one.
+"check-secrets install-hooks, the file it writes into"->describe(() => {
+  let latin1 = NodeJs.StringEncoding.latin1
+  // The bytes of a file, a character for each.
+  let bytesOf = (repository, name) =>
+    `${repository}/${name}`->NodeJs.Fs.readFileSync->NodeJs.Buffer.toStringWithEncoding(latin1)
+  "keeps a byte that is no UTF-8 in a line of the project's as it is"->test(() => {
+    let repository = emptyRepository()
+    // A comment in Latin-1: its é is the one byte E9.
+    let above = "#!/bin/bash\n# le caf\u00e9 du projet\nstatus=0\n\n"
+    `${repository}/.githooks`->NodeJs.Fs.mkdirSyncWith({recursive: true})
+    `${repository}/.githooks/pre-commit`->NodeJs.Fs.writeFileSync(
+      `${above}${CheckSecrets_HookFiles.first}\nan old block\n${CheckSecrets_HookFiles.last}\n\nexit "\${status}"\n`->NodeJs.Buffer.fromStringWithEncoding(
+        latin1,
+      ),
+    )
+    let (_, lines) = repository->installHooks([])
+    let after = repository->bytesOf(".githooks/pre-commit")
+    (
+      lines->Array.get(0),
+      after->String.startsWith(`${above}${CheckSecrets_HookFiles.first}\n# Written by`),
+      after->String.endsWith(`\n${CheckSecrets_HookFiles.last}\n\nexit "\${status}"\n`),
+      repository->installHooks(["--check"])->Pair.first,
+    )
+    ->expect
+    ->toEqual((
+      Some(".githooks/pre-commit: updated: the block is written again"),
+      true,
+      true,
+      InPlace,
+    ))
+  })
+  "writes a folder whose name is not ASCII into the block as UTF-8"->test(() => {
+    let repository = folder()
+    repository->git(["init", "-q", "-b", "main"])
+    repository->git(["config", "core.hooksPath", "hooks"])
+    repository->installIn("caf\u00e9")
+    `${repository}/caf\u00e9`->installHooks([])->ignore
+    (
+      repository
+      ->textOf("hooks/pre-commit")
+      ->String.includes("\ncheck_secrets_folder='caf\u00e9'\n"),
+      `${repository}/caf\u00e9`->installHooks(["--check"])->Pair.first,
+    )
+    ->expect
+    ->toEqual((true, InPlace))
+  })
+  // The limit is of the size of a file the process may write, 2048 bytes here, less than
+  // a hook file with the block: the write of the new file stops halfway.
+  "leaves the hook that was there whole when the new one cannot be written to its end"->test(() => {
+    let repository = emptyRepository()
+    let before = CheckSecrets_HookFiles.whole(PreCommit, {...plain, install: "yarn install"})
+    repository->write(".githooks/pre-commit", before)
+    `${repository}/.githooks/pre-commit`->NodeJsGaps.Fs.chmodSync(0o755)
+    let result =
+      repository->run(
+        "sh",
+        [
+          "-c",
+          `ulimit -f 4 || exit 99; exec "$0" "$1" install-hooks`,
+          NodeJs.Process.process->NodeJs.Process.execPath,
+          script,
+        ],
+      )
+    (
+      result.status == Some(0) || result.status == Some(99),
+      repository->textOf(".githooks/pre-commit") == before,
+      repository->runs(".githooks/pre-commit"),
+    )
+    ->expect
+    ->toEqual((false, true, true))
+  })
+  "keeps the mode of a file it writes into, and what a link leads to is what it writes"->test(
+    () => {
+      let repository = emptyRepository()
+      repository->write(
+        "tools/the-hook",
+        CheckSecrets_HookFiles.whole(PreCommit, {...plain, install: "yarn install"}),
+      )
+      `${repository}/tools/the-hook`->NodeJsGaps.Fs.chmodSync(0o750)
+      `${repository}/.githooks`->NodeJs.Fs.mkdirSyncWith({recursive: true})
+      TestLib_NodeJsGaps.Fs.symlinkSync(
+        ~target="../tools/the-hook",
+        ~path=`${repository}/.githooks/pre-commit`,
+      )
+      repository->installHooks([])->ignore
+      (
+        repository->textOf("tools/the-hook") == CheckSecrets_HookFiles.whole(PreCommit, plain),
+        (`${repository}/tools/the-hook`->NodeJsGaps.Fs.statSync).mode->Int.bitwiseAnd(0o777),
+        NodeJs.Fs.lstatSync(
+          #String(`${repository}/.githooks/pre-commit`),
+        )->NodeJs.Fs.Stats.isSymbolicLink,
+        `${repository}/.githooks`->NodeJs.Fs.readdirSync->Array.toSorted(String.compare),
+      )
+      ->expect
+      ->toEqual((true, 0o750, true, ["pre-commit", "pre-push"]))
+    },
+  )
+})
+
+// git gives a hook the place of the repository in its environment, and with that set it
+// names the folder it runs in as the top of the worktree. The installer finds the top
+// as the check does.
+"check-secrets install-hooks, run by a git hook in a linked worktree, in the project's folder"->describe(
+  () => {
+    let made = () => {
+      let repository = folder()
+      repository->git(["init", "-q", "-b", "main"])
+      repository->git(["config", "core.hooksPath", "web/.githooks"])
+      repository->write(".gitignore", "node_modules\n")
+      repository->write("web/package.json", "{}\n")
+      repository->git(["add", "-A"])
+      repository->git(["commit", "-q", "-m", "first"])
+      let worktree = repository->linked
+      worktree->installIn("web")
+      let gitDir = worktree->gitOutput(["rev-parse", "--absolute-git-dir"])
+      (
+        worktree,
+        Some(
+          Dict.fromArray(
+            environment(worktree)
+            ->Dict.toArray
+            ->Array.concat([("GIT_DIR", gitDir), ("GIT_INDEX_FILE", `${gitDir}/index`)]),
+          ),
+        ),
+      )
+    }
+    let hooked = (worktree, environment, arguments) =>
+      CheckSecrets_InstallHooks.run(~cwd=`${worktree}/web`, ~arguments, ~environment)
+    "writes the hook files of that worktree, where its hooks are, and fills in the folder"->test(
+      () => {
+        let (worktree, environment) = made()
+        (
+          worktree->hooked(environment, []),
+          `${worktree}/web/web`->NodeJs.Fs.existsSync,
+          worktree
+          ->textOf("web/.githooks/pre-commit")
+          ->String.includes("\ncheck_secrets_folder='web'\n"),
+        )
+        ->expect
+        ->toEqual((
+          (InPlace, ["web/.githooks/pre-commit: created", "web/.githooks/pre-push: created"]),
+          false,
+          true,
+        ))
+      },
+    )
+    "--check there says of the files what it says elsewhere"->test(() => {
+      let (worktree, environment) = made()
+      `${worktree}/web`->installHooks([])->ignore
+      worktree
+      ->hooked(environment, ["--check"])
+      ->expect
+      ->toEqual((
+        InPlace,
+        [
+          "web/.githooks/pre-commit: the block is the one of this version",
+          "web/.githooks/pre-push: the block is the one of this version",
+        ],
+      ))
+    })
+  },
+)
 
 "check-secrets install-hooks, the folder of the hooks"->describe(() => {
   // git's own folder of hooks is not committed: a hook there protects one clone.
@@ -331,6 +578,87 @@ let reason = ((outcome: CheckSecrets_InstallHooks.outcome, _)) =>
       )
       ->expect
       ->toEqual([Some(true), Some(true), Some(true)])
+    },
+  )
+  // The folder of a tool that manages hooks is such a one: the tool makes it, and a rule
+  // keeps it out of the repository.
+  [
+    (
+      "by a rule of the repository's",
+      (repository: string) => repository->write(".gitignore", ".env\nnode_modules\n.a-tool/_\n"),
+    ),
+    (
+      "by a rule in the folder itself",
+      repository => repository->write(".a-tool/_/.gitignore", "*\n"),
+    ),
+  ]->Array.forEach(((how, ignore)) =>
+    `writes nothing where core.hooksPath names a folder git ignores ${how}, and says why`->test(
+      () => {
+        let repository = emptyRepository()
+        repository->git(["config", "core.hooksPath", ".a-tool/_"])
+        repository->ignore
+        (
+          repository->installHooks([])->reason,
+          `${repository}/.a-tool/_/pre-commit`->NodeJs.Fs.existsSync,
+          repository->installHooks(["--check"])->reason->Option.isSome,
+        )
+        ->expect
+        ->toEqual((
+          Some(
+            "core.hooksPath names .a-tool/_, which git ignores in this repository (a rule of a .gitignore names it): a hook there is not committed with the project, and would protect this one clone. That is the folder of a tool that manages hooks, when one is used. Name the project's folder of hooks with --hooks-dir <folder>, which is taken as it is named.",
+          ),
+          false,
+          true,
+        ))
+      },
+    )
+  )
+  "--hooks-dir names such a folder all the same"->test(() => {
+    let repository = emptyRepository()
+    repository->git(["config", "core.hooksPath", ".a-tool/_"])
+    repository->write(".a-tool/_/.gitignore", "*\n")
+    let (outcome, lines) = repository->installHooks(["--hooks-dir", ".a-tool/_"])
+    (outcome, lines)
+    ->expect
+    ->toEqual((InPlace, [".a-tool/_/pre-commit: created", ".a-tool/_/pre-push: created"]))
+  })
+  "a hook folder whose files are committed is none git ignores, whatever a rule says"->test(() => {
+    let repository = emptyRepository()
+    repository->installHooks([])->ignore
+    repository->git(["add", "-f", ".githooks"])
+    repository->write(".gitignore", ".env\nnode_modules\n.githooks\n")
+    repository
+    ->installHooks([])
+    ->expect
+    ->toEqual((InPlace, [".githooks/pre-commit: unchanged", ".githooks/pre-push: unchanged"]))
+  })
+  // The temporary folder of the tests is behind a link on some systems: the path as it
+  // was made, and the top as git names it, are then two spellings of one folder.
+  "takes an absolute core.hooksPath, also one that reaches the repository's folder through a link"->test(
+    () => {
+      let linkedTo = repository => {
+        let link = `${folder()}/a-link`
+        TestLib_NodeJsGaps.Fs.symlinkSync(~target=repository, ~path=link)
+        link
+      }
+      [(repository: string) => repository, repository => repository->top, linkedTo]
+      ->Array.map(
+        spelled => {
+          let repository = emptyRepository()
+          repository->git(["config", "core.hooksPath", `${repository->spelled}/.githooks`])
+          repository->installHooks([])
+        },
+      )
+      ->expect
+      ->toEqual(
+        Array.make(
+          ~length=3,
+          (
+            CheckSecrets_InstallHooks.InPlace,
+            [".githooks/pre-commit: created", ".githooks/pre-push: created"],
+          ),
+        ),
+      )
     },
   )
   "--hooks-dir names the folder, from where it is run, whatever core.hooksPath says"->test(() => {

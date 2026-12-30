@@ -157,6 +157,19 @@ let pathSetting = (cwd, name, ~environment: environment) => {
   }
 }
 
+// Whether a rule of the repository ignores this path: git says so with a status of its
+// own, 0 for one it ignores and 1 for one it does not. A path that is tracked is none
+// git ignores, whatever the rules say.
+let ignores = (cwd, path, ~environment: environment) => {
+  let args = ["check-ignore", "-q", "--", path]
+  let ran = run(cwd, args, ~environment)
+  switch ran.status {
+  | Some(0) => Ok(true)
+  | Some(1) => Ok(false)
+  | _ => args->failed(ran)
+  }
+}
+
 // The output of a git command that lists files, and has to list all of them. git ends
 // such a command with 0 and a warning when it could not open a folder or read a file of
 // ignore rules: what it then lists is not all there is. So a word on its standard error

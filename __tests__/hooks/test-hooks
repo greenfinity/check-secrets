@@ -1319,6 +1319,21 @@ status=$?
 is "pre-push without a standard input: refused" 1 "${status}"
 has "pre-push without a standard input: says so" "${out}" "the lines git gives for the refs of the push could not be read"
 
+# A standard input that is there and cannot be read (a folder): `read` ends
+# as it does at the end of the lines, and what it says is the one sign of
+# it. Not "no refs" either.
+out="$("${repo}/web/.githooks/pre-push" origin "${repo}.git" 2>&1 < "${work}")"
+status=$?
+is "pre-push with a standard input that cannot be read: refused" 1 "${status}"
+has "pre-push with a standard input that cannot be read: says so" "${out}" "pre-push: the lines git gives for the refs of the push could not be read (the standard input gave an error, or nothing came back of the reading): the push is refused"
+has "pre-push with a standard input that cannot be read: what read said is shown" "${out}" "read error"
+# With the lines as git gives them, the same file reads them: one ref that
+# publishes nothing.
+out="$(printf 'refs/heads/main %s refs/heads/main %s\n' "$(head_of main)" "$(head_of main)" | "${repo}/web/.githooks/pre-push" origin "${repo}.git" 2>&1)"
+status=$?
+is "pre-push with one line of a ref that is on the remote: it succeeds" 0 "${status}"
+has "pre-push with one line of a ref that is on the remote: the line arrived" "${out}" "refs/heads/main to refs/heads/main: no commit that origin does not have already, nothing to check"
+
 # What is pushed given by a revision with a space in it.
 unhooked commit -q --allow-empty -m "two words" || exit 2
 run git push origin ":/two words:refs/heads/by-a-revision"
@@ -1426,6 +1441,101 @@ is "one by one, a yes and then no answer: the push is refused" 1 "${status}"
 has "one by one, a yes and then no answer: the yes is said" "${out}" "the push is refused: a value of an env file that git ignores is in the commits it would publish"
 has "one by one, a yes and then no answer: and that the check did not answer" "${out}" "the push is refused: check-secrets did not answer"
 install "${repo}"
+
+# --- a file in the place of the command that is not the command -----------------
+
+# An empty file, a copy of the command that was cut off before its last
+# lines, a file that ends with 0 and says nothing: each ends with 0, as the
+# command does for a "no". The block asks the command for a status of its
+# own for a "no", and takes no other: a commit and a push with a value do
+# not go through on what a half-written install left there.
+new_repo not-the-command
+unhooked push -q origin main 2> /dev/null || exit 2
+git checkout -q -b leaking
+leak docs/setup.md "leaking, the value"
+printf 'key again: %s\n' "${value}" >> docs/setup.md
+git add docs/setup.md
+before="$(head_of)"
+in_place="${repo}/web/node_modules/.bin/check-secrets-hook"
+# in_the_place <kind>: the file that is there in the place of the command.
+in_the_place() {
+  rm -f "${in_place}"
+  case "$1" in
+    "an empty file") : > "${in_place}" ;;
+    "a copy cut off before the mode is run") sed '/^case "\${1:-}" in$/,$d' "${script}" > "${in_place}" ;;
+    "a copy cut off before its options") sed '/^while \[ \$# -gt 0 \]; do$/,$d' "${script}" > "${in_place}" ;;
+    "a file that ends with 0 and says nothing") printf '#!/bin/sh\nexit 0\n' > "${in_place}" ;;
+  esac
+  chmod +x "${in_place}"
+}
+for kind in "an empty file" "a copy cut off before the mode is run" "a copy cut off before its options" "a file that ends with 0 and says nothing"; do
+  in_the_place "${kind}"
+  is "${kind} in the place of the command: it ends with 0 by itself" 0 "$("${in_place}" --staged > /dev/null 2>&1; echo $?)"
+  run git commit -m "a value, and ${kind} in the place of the command"
+  is "${kind} in the place of the command, a commit with a value: refused" 1 "${status}"
+  has "${kind} in the place of the command, a commit: says that 0 is no answer, and what to run" "${out}" "check-secrets-hook: ${in_place} ended with 0, which is no answer of the command for hooks: the file is not that command, or not all of it (an install that is not whole). Run \`nvm use && yarn install\` in web/.
+check-secrets-hook: the commit is refused: check-secrets did not answer (the reason is above). A commit goes through only when the check ran and said \"no\"."
+  is "${kind} in the place of the command, a commit: no commit" "${before}" "$(head_of)"
+  run git push origin leaking
+  is "${kind} in the place of the command, a push with a value: refused" 1 "${status}"
+  has "${kind} in the place of the command, a push: says that 0 is no answer" "${out}" "ended with 0, which is no answer of the command for hooks"
+  has "${kind} in the place of the command, a push: refused in the words of the command" "${out}" "check-secrets-hook: the push is refused: check-secrets did not answer (the reason is above)."
+  is "${kind} in the place of the command, a push: nothing pushed" "" "$(on_remote refs/heads/leaking)"
+done
+# A copy that cannot be run, and one that ends with a status of its own.
+in_the_place "an empty file"
+chmod -x "${in_place}"
+run git commit -m "a value, and a file that cannot be run in the place of the command"
+is "a file that cannot be run in the place of the command, a commit with a value: refused" 1 "${status}"
+has "a file that cannot be run in the place of the command: says so" "${out}" "ended with 126, which is no answer of the command for hooks"
+printf '#!/bin/sh\nexit 21\n' > "${in_place}"
+chmod +x "${in_place}"
+git reset -q
+git checkout -q -- docs/setup.md
+printf 'harmless\n' >> README.md
+git add README.md
+run git commit -m "clean, a file that ends with the status of a no"
+is "the status asked for is the one thing taken for a no: a file that ends with it lets a commit through" 0 "${status}"
+install "${repo}"
+
+# The command itself: with --no-as its "no" is that status, and only its
+# "no" is.
+out="$(printf '' | "${in_place}" --no-as 21 --pushed origin "${repo}.git" 0 2>&1)"
+status=$?
+is "the script with --no-as 21, a push without a ref: 21" 21 "${status}"
+printf 'more\n' >> README.md
+git add README.md
+run "${in_place}" --no-as 21 --staged
+is "the script with --no-as 21, clean staged changes: 21" 21 "${status}"
+has "the script with --no-as 21, clean staged changes: the answer of check-secrets" "${out}" "no: no value of ${env_file} is in the staged changes"
+printf 'key: %s\n' "${value}" >> README.md
+git add README.md
+run "${in_place}" --no-as 21 --staged
+is "the script with --no-as 21, a value in the staged changes: 1" 1 "${status}"
+git reset -q
+git checkout -q -- README.md
+out="$(printf '' | "${in_place}" --no-as 21 --pushed origin "${repo}.git" 1 2>&1)"
+status=$?
+is "the script with --no-as 21, fewer lines than were said: 2" 2 "${status}"
+for wrong in 0 1 2 126 1000 21x ""; do
+  run "${in_place}" --no-as "${wrong}" --staged
+  is "the script, --no-as '${wrong}': the usage, an error" 2 "${status}"
+done
+
+# A linked worktree whose own install is of a version from before the
+# command for hooks: the main worktree's command runs, and the line says
+# that, and not that nothing is installed there.
+git worktree add -q "${work}/not-the-command-older" -b older main
+cd "${work}/not-the-command-older" || exit 2
+mkdir -p web/node_modules/.bin
+ln -s "${tool}" web/node_modules/.bin/check-secrets
+printf 'more\n' >> README.md
+git add README.md
+run git commit -m "clean, in a worktree with an older install"
+is "linked worktree with an install from before the command for hooks: the commit succeeds" 0 "${status}"
+has "linked worktree with an install from before the command for hooks: says which command it runs, and why" "${out}" "check-secrets-hook: this worktree's check-secrets is a version from before the command for hooks: using the one of the main worktree (${repo}/web/node_modules)"
+lacks "linked worktree with an install from before the command for hooks: not said to have none" "${out}" "this worktree has no check-secrets installed"
+cd "${repo}" || exit 2
 
 # --- the script by itself -------------------------------------------------------
 
