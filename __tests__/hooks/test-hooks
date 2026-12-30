@@ -1815,6 +1815,59 @@ is "hook file that sources a file under a condition: the installer leaves it, 1"
 run git commit -m "a value, the sourced file ends the hook"
 is "hook file that sources a file that ends it: the commit with a value is made, which is what the rule is for" "0 a value, the sourced file ends the hook" "${status} $(git log -1 --format=%s)"
 
+# --- a step of the project's that changes folder, above the block ----------------
+
+# A clone of another project is kept inside the working tree, with
+# check-secrets installed in it and no env file. A step of the hook file
+# that changes into it leaves the block of the check there: the block finds
+# the clone's command, the check answers for the clone, and a commit of the
+# outer repository with a value goes through. So the installer takes no hook
+# file in which a change of folder can outlive its line, and --check answers
+# 1 for one; in a subshell the change ends with the step.
+new_repo changing-folder
+mkdir -p nest/web
+(
+  cd nest || exit 2
+  git init -q -b main .
+  git config user.email test@example.com
+  git config user.name Test
+  git config commit.gpgsign false
+  printf 'node_modules\n' > .gitignore
+  printf '# the clone\n' > README.md
+  git add -A
+  git commit -q -m "the clone, first"
+) || exit 2
+install "${repo}/nest"
+printf 'nest\n' >> .gitignore
+git add .gitignore
+unhooked commit -q -m "the clone is kept out of the repository" || exit 2
+taken="$(cat web/.githooks/pre-commit)"
+before="$(head_of)"
+printf 'key: %s\n' "${value}" >> docs/setup.md
+git add docs/setup.md
+
+with_lines '( cd nest && true ) || status=1'
+install_hooks "${repo}"
+is "hook file with a step that changes folder in a subshell: the installer takes it" "web/.githooks/pre-commit: unchanged
+web/.githooks/pre-push: unchanged" "${installed}"
+run git commit -m "a value, a step that changes folder in a subshell"
+is "a step that changes folder in a subshell, a commit with a value: refused" 1 "${status}"
+has "a step that changes folder in a subshell: the check answered for this repository" "${out}" "yes: a value of ${env_file} is in the staged changes"
+is "a step that changes folder in a subshell: no commit" "${before}" "$(head_of)"
+
+with_lines 'cd nest'
+run bash -c 'cd web && node "$1" install-hooks --check' bash "${tool}"
+is "hook file with a step that changes folder for the steps below: --check answers 1" 1 "${status}"
+has "hook file with a step that changes folder: says which line, and what such a step does" "${out}" "web/.githooks/pre-commit: the block is there, and the text of the file does not tell that the hook reaches it and exits with its status: line 5 changes the folder (cd, pushd, popd) where the change can outlive the line"
+has "hook file with a step that changes folder: says what such a step does" "${out}" "A step that changes folder does so in a subshell, on one line (\`(cd web && a-step) || status=1\`), or in a script of its own"
+run bash -c 'cd web && node "$1" install-hooks' bash "${tool}"
+is "hook file with a step that changes folder: the installer leaves it, 1" 1 "${status}"
+is "hook file with a step that changes folder: the file is as it was" "cd nest" "$(sed -n 5p web/.githooks/pre-commit)"
+# What the rule is for: with that file, the check is asked in the clone.
+run git commit -m "a value, a step that changes folder for the steps below"
+is "hook file that changes into a clone above the block: the commit with a value is made, which is what the rule is for" "0 a value, a step that changes folder for the steps below" "${status} $(git log -1 --format=%s)"
+lacks "hook file that changes into a clone above the block: the check did not answer for this repository" "${out}" "${env_file}"
+
 # --- pre-push without the block that reads the lines of the push -----------------
 
 # The block of the check, pasted by hand into a file that has not the other

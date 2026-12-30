@@ -405,6 +405,13 @@ type placed =
 //       - in pre-push, the word `ref_count` but as `${ref_count}` or `$ref_count`, or the
 //         word `refs` but as `${refs}`, `${refs-}`, `$refs`, or before a `/` and a name
 //         (refs/heads/main);
+//       - a word that changes the folder (cd, pushd, popd) where the change can outlive
+//         the line: anywhere but inside a subshell that the line itself opens and
+//         closes, a group in parentheses or a `$(…)` (`subshells`). The steps below
+//         such a line would run in the other folder, the block of the check among
+//         them: it looks for the command from the folder it is in, and the check
+//         answers for the repository it finds there, which in a clone kept inside the
+//         working tree is that clone;
 //   - neither the line above a block nor the line above the last line ends with a
 //     backslash, which would join the next line to it;
 //   - bash reads what stands above each block as whole commands, and what stands above
@@ -481,10 +488,85 @@ type placed =
   let refs = "refs"->word
   let refsRead = /\$\{refs-?\}|\$refs(?![A-Za-z0-9_])|(^|[^A-Za-z0-9_])refs(?=\/[A-Za-z])/g
 
+  // For each character of a line, whether it stands inside a subshell that the line
+  // itself opens and closes: what changes the folder there cannot outlive the line.
+  //
+  // It is a reading of one line, and no shell. A parenthesis counts outside quotes, and
+  // inside double quotes after a `$`; a backslash takes the next character out of the
+  // count, but between single quotes. Whatever does not come out even is taken for no
+  // subshell at all, for the whole line: a `)` that closes nothing (the pattern of a
+  // `case`), a group or a quote that the line leaves open. Between backticks nothing
+  // counts as one: what is there is not read. What a character stands in, from the
+  // outside in, is a subshell (a group in parentheses or a `$(…)`) or one of the three
+  // kinds of quotes.
+  let subshells = line => {
+    let stack = ref(list{})
+    let skip = ref(false)
+    let broken = ref(false)
+    let before = ref("")
+    let marks =
+      line
+      ->String.split("")
+      ->Array.map(char => {
+        let inside = stack.contents->List.some(within => within == #Subshell)
+        let opens = within => stack := list{within, ...stack.contents}
+        let closes = () => stack := stack.contents->List.tail->Option.getOr(list{})
+        if skip.contents {
+          skip := false
+        } else {
+          switch (stack.contents->List.head, char) {
+          | (Some(#Single), "'") | (Some(#Ticks), "`") | (Some(#Double), "\"") => closes()
+          | (Some(#Single), _) => ()
+          | (_, "\\") => skip := true
+          | (Some(#Ticks), _) => ()
+          | (Some(#Double), "`") => opens(#Ticks)
+          | (Some(#Double), "(") if before.contents == "$" => opens(#Subshell)
+          | (Some(#Double), _) => ()
+          | (_, "'") => opens(#Single)
+          | (_, "\"") => opens(#Double)
+          | (_, "`") => opens(#Ticks)
+          | (_, "(") => opens(#Subshell)
+          | (Some(#Subshell), ")") => closes()
+          | (None, ")") => broken := true
+          | _ => ()
+          }
+        }
+        before := char
+        inside
+      })
+    broken.contents || stack.contents != list{} ? marks->Array.map(_ => false) : marks
+  }
+
+  // A word that changes the folder the hook is in.
+  let changing = /(^|[^A-Za-z0-9_.\/-])(cd|pushd|popd)(?=$|[^A-Za-z0-9_.\/-])/g
+
+  // Whether a line changes the folder where the change can outlive the line: one of
+  // those words outside every subshell the line itself opens and closes.
+  let changesFolder = line => {
+    let inside = line->subshells
+    line
+    ->String.replaceRegExpBy2Unsafe(changing, (
+      ~match,
+      ~group1,
+      ~group2 as _,
+      ~offset,
+      ~input as _,
+    ) => {
+      // The word stands after what is before it.
+      let at = offset + group1->String.length
+      inside->Array.get(at)->Option.getOr(false) ? match : `${group1}\u0000`
+    })
+    ->String.includes("\u0000")
+  }
+
   // Why a line outside the block cannot stand in a hook file with the block: None when
   // nothing in it says so.
   let wrongIn = (line, hook) =>
-    if ending->RegExp.test(line) {
+    if line->changesFolder {
+      Some(
+        "changes the folder (cd, pushd, popd) where the change can outlive the line: the steps below, the block of the check among them, would run in the other folder, and the check would answer for the repository it finds there. A step that changes folder does so in a subshell, on one line (`(cd web && a-step) || status=1`), or in a script of its own",
+      )
+    } else if ending->RegExp.test(line) {
       Some(
         "has a word that can end the hook, or hand it over, before its last line (exit, exec, return, eval, source, trap, kill): whether the block is reached, and the hook exits with its status, is not guessed at",
       )

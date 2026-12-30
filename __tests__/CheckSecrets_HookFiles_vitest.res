@@ -21,6 +21,7 @@ let which = reason =>
   [
     ("of the shape", "shape"),
     ("a word that can end the hook", "ends"),
+    ("changes the folder", "folder"),
     ("a `.` as a word of its own", "dot"),
     ("here-document", "here-document"),
     ("has the word `status`", "status"),
@@ -579,6 +580,63 @@ let framedPush = `#!/bin/bash\n\nstatus=0\n\n${stepOfPush}\n\nexit "\${status}"\
       ->toEqual(ByHand(`line 4 ${ended}`))
     },
   )
+  // A step that changes folder leaves the steps below it in that folder, the block of
+  // the check among them, which looks for the command from there: in a clone kept
+  // inside the working tree, the check answers for the clone.
+  [
+    ("by itself", "cd nest"),
+    ("before a command", "cd web && a-step || status=1"),
+    ("after a command", "a-step; cd .."),
+    ("under a condition", "if [ -d web ]; then cd web; fi"),
+    ("in a group in braces, which is no subshell", "{ cd web; a-step; }"),
+    ("in a function", "a_step() { cd web; }"),
+    ("through builtin", "builtin cd web"),
+    ("with pushd", "pushd web > /dev/null"),
+    ("with popd", "popd"),
+    ("after a subshell that is closed", "(a-step) ; cd web"),
+    ("to a folder a subshell names", `here="$(pwd)"; cd "\${here}/web"`),
+    ("in a group in parentheses that the line leaves open", "(cd web"),
+    ("in a branch of a case, whose pattern closes nothing", `case "\${1:-}" in a) cd web ;; esac`),
+    ("between backticks, which are not read", "a-step `cd web && pwd`"),
+    ("after a parenthesis in a quote", `(echo "(" ) ; cd web ; echo ")"`),
+    ("after a parenthesis behind a backslash", "echo \\( ; cd web ; echo \\)"),
+  ]->Array.forEach(((how, steps)) =>
+    `with a step that changes the folder ${how}, it is not put in`->test(
+      () => {
+        Some(having(steps))
+        ->place(PreCommit, below)
+        ->expect
+        ->toEqual(
+          ByHand(
+            "line 3 changes the folder (cd, pushd, popd) where the change can outlive the line: the steps below, the block of the check among them, would run in the other folder, and the check would answer for the repository it finds there. A step that changes folder does so in a subshell, on one line (`(cd web && a-step) || status=1`), or in a script of its own",
+          ),
+        )
+      },
+    )
+  )
+  // Inside a subshell that the line itself opens and closes, the change ends with it.
+  [
+    ("in a group in parentheses", "(cd web && a-step) || status=1"),
+    ("in such a group with a quoted folder", `( cd "\${here}/web" && a-step ) || status=1`),
+    ("in such a group under a condition", "if ! (cd web && a-step); then status=1; fi"),
+    ("in a subshell that names a folder", `here="$(cd "$(dirname "$0")" && pwd)"`),
+    ("in a subshell that is an argument", `a-step "$(cd web && pwd)" || status=1`),
+    ("in a group inside a group", "(a-step && (cd web && another-step)) || status=1"),
+    ("in a group, after a parenthesis in a quote", `(echo "(" && cd web && a-step) || status=1`),
+  ]->Array.forEach(((how, steps)) =>
+    `a step that changes the folder ${how} is taken`->test(
+      () => {
+        Some(having(steps))->place(PreCommit, below)->byHandOr->expect->toBe("written")
+      },
+    )
+  )
+  "a name that has one of the words in it is none"->test(() => {
+    Some(having("a-step --cd web || status=1\ntools/cd-step abcd cd.txt ./cd || status=1"))
+    ->place(PreCommit, below)
+    ->byHandOr
+    ->expect
+    ->toBe("written")
+  })
   "with a here-document, which could take the block for its text, it is not put in"->test(() => {
     Some(having("cat << EOF\ntext"))
     ->place(PreCommit, below)
@@ -764,6 +822,14 @@ let framedPush = `#!/bin/bash\n\nstatus=0\n\n${stepOfPush}\n\nexit "\${status}"\
         file->notReached->expect->toEqual((why, why))
       },
     )
+  )
+  "a step above the block changes the folder: neither unchanged nor the block of this version"->test(
+    () => {
+      `status=0\ncd nest\n${block}\nexit "\${status}"\n`
+      ->notReached
+      ->expect
+      ->toEqual(("not reached: folder", "not reached: folder"))
+    },
   )
   "the same of a block that would be written again: the file is left as it is"->test(() => {
     Some(`status=0\nif false; then\n${first}\nan old block\n${last}\nfi\nexit "\${status}"\n`)
