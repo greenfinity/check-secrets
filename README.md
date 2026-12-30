@@ -232,7 +232,22 @@ yarn check-secrets --commits origin/main..HEAD   # before a push
 
 The package holds its compiled files: the command runs after the install, with no ReScript build and no compiler in the repository that uses it. Its one dependency is the ReScript runtime the compiled files import.
 
-To have git ask the question itself, before a commit and before a push, see "Hooks".
+To have git ask the question itself, before a commit and before a push, see "Hooks". What follows is of the check under any hook: the hook files of the installer, which run it at the top git starts a hook in, and a hook or a step of a project's own, which may have changed folder before.
+
+git tells a hook where the repository, its working tree and its index are in more than one way, and in some of them the folder a hook has changed into would pass for the top, or the index would be looked for below it. The check then finds the top itself, and reads the index from there:
+
+- in the main working tree, also when the hook names the repository itself (`export GIT_DIR=…`), and for a commit of some paths only (`git commit <path>`, `git commit -a`);
+- in a linked worktree, and in a repository whose `.git` is a file that leads elsewhere (a submodule, `git init --separate-git-dir`);
+- when git was run with `--git-dir` and `--work-tree`, the first an absolute path.
+
+Where it cannot tell, it says that it could not look, and the commit is stopped:
+
+- when git names the repository to the hook by a path that is not absolute (`.git`) and the hook has changed into a folder from which that path names nothing. git names it so when it was run with a `--git-dir` that is no absolute path (`git --git-dir=.git commit`), and, in the main working tree, when it was run with `--work-tree` and no `--git-dir` (`git --work-tree=<path> commit`). In a linked worktree a hook of `git --work-tree=<path> commit` is given the repository by an absolute path, and is answered. When the folder the hook changed into is a repository of its own, the path names that one, and the check answers for it ("Limits of this version");
+- when the hook is in a folder outside the working tree;
+- when the hook is inside another repository (a submodule, a clone kept in the working tree) and its environment names the outer one: in a linked worktree; when the repository is named by a path that is not absolute beside a working tree that is named by an absolute one (`git --work-tree=<path> push`, an exported `GIT_WORK_TREE`): the path then names one repository from the working tree and another from the hook's folder; and when the working tree is named so and the repository is not named at all, where git finds the inner repository from the hook's folder. Without any of that, the check takes the inner repository for the one it was started in ("Limits of this version");
+- when the repository is kept apart from its working tree with nothing in the tree that leads to it (the files of a home folder, with `git --git-dir=… --work-tree=…`) and the hook has changed into a folder below the top. git takes whatever folder it is asked in for the top of such a tree, so the check asks the index: the folder is the top when at least one file of the index is there as the index took it down (the same file by its place on the disk, its size and its times, whatever is in it), and no file of the index is so in a folder above it. A hook that stays at the top is answered, also with tracked files deleted, changed or not checked out. A working tree named by an absolute path (`export GIT_WORK_TREE="$PWD"` as the first line of the hook, before it changes folder) is the top without that question. What the question costs and what it cannot tell is under "Limits of this version";
+- when the index that git or the hook names (`GIT_INDEX_FILE`) is not there: git would read it as an empty one. And when it is named by a path that is not absolute and there is one file at that path from the top of the working tree and another from the folder the hook is in;
+- when another variable of git's that names a path holds one that is not absolute (`GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_COMMON_DIR`, `GIT_SHALLOW_FILE`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`): from which folder it is meant, nothing says.
 
 ## Hooks
 
@@ -244,7 +259,7 @@ yarn check-secrets install-hooks      # in the folder of the package.json that h
 git add .githooks                     # the two files it made, pre-commit and pre-push
 ```
 
-The hooks need what the check needs, Node 22 or later and git, and bash, 3.2 or later.
+The hooks need what the check needs, Node 22 or later and git, and bash, 3.2 or later. The push hook asks the check for the commits of a range, which needs git 2.31 or later ("Using it in a repository"): with an older git the check says that it could not look, and the push is refused.
 
 ### What the two hooks do
 
@@ -259,7 +274,7 @@ Before the mode the command takes what the project knows, which changes the word
   - Do not commit or push it. For a commit: take the value out of the staged changes and commit again. For a push: the value is in a commit, and a further commit that removes it leaves it there; the commit is made again without it ("Taking a value out of a commit"). A value that was pushed, or passed on in any way, is replaced where it came from.
   - **An agent stops and reports** what the "yes" line says. It never uses `--no-verify`. The lines the hook prints say so.
   - `--no-verify` is a person's decision, for the commits the check answers "yes" on purpose ("Limits of this version"), of two kinds. One adds an env file that is meant to be committed (one that no ignore rule names), or changes a value of such a file; the push after it needs no `--no-verify`, since what is committed of such a file is not looked for. The other takes a value out of a tracked file when the value is pushed already: the removed line is in the change, and the value is leaked all the same. Its push is answered "yes" too, and is let through with `--no-verify` only for a value that is published already and accepted as that.
-- **no answer**: refused as well, with the reason. The package is not installed, or not whole; `node` is not on the `PATH` or is older than 22; the remote could not be asked what it has; the lines git gives for the push did not arrive; the check ended with 2, by a signal, with a status and without the line that belongs to it (an exit of 0 counts as a "no" only with the check's "no:" or "nothing was looked for:" line, an exit of 1 as a "yes" only with its "yes:" line), or with anything else that is not an answer. Never a skip. An agent runs what the reason names, or stops and reports; it does not use `--no-verify` here either.
+- **no answer**: refused as well, with the reason. The package is not installed, or not whole; `node` is not on the `PATH` or is older than 22; the remote could not be asked what it has; the lines git gives for the push did not arrive; the check ended with 2, which is its own "could not look" (an env file that is no UTF-8 text, a top of the working tree it cannot tell: "The three answers"), by a signal, with a status and without the line that belongs to it (an exit of 0 counts as a "no" only with the check's "no:" or "nothing was looked for:" line, an exit of 1 as a "yes" only with its "yes:" line), or with anything else that is not an answer. Never a skip. An agent runs what the reason names, or stops and reports; it does not use `--no-verify` here either.
 
 ### Taking a value out of a commit
 
@@ -295,7 +310,7 @@ The listing is never another repository's than the one the push goes to. git giv
 
 What the hook prints never has the user and the password or token of a URL (`https://user:token@host/…`), as they are written there or with a `%40` decoded, in its own lines or in what git and ssh say beside a listing. That is shown and never read: what the remote has is taken from the listing's standard output only, and there from the lines that are lines of a listing.
 
-All of a commit is read: git is told, for the check, not to follow replace refs (`git replace` changes what git shows of a commit, not what a push sends), and to show a whole message as it was written, what a merge brought and the changes of a first commit, whatever `format.pretty`, `i18n.logOutputEncoding`, `log.diffMerges` and `log.showRoot` say in the configuration or after `git -c`. So the three settings that "Limits of this version" names for `--commits` take nothing away from the push hook.
+All of a commit is read, and the commits are taken as they are. What git shows of a commit, the check asks of it thing by thing, whatever the git configuration says, in the file, in the environment or after `git -c` ("The three modes"): a whole message as it was written, what a merge brought, the changes of a first commit. And neither the check nor the command for hooks, which tells the check which commits a push publishes, goes by a replace ref or a file of grafts: `git replace` puts another commit in a commit's place and a graft gives a commit other parents, for git's own commands, and neither changes what the commit is.
 
 ### What is answered "yes" though nothing new is published
 
@@ -313,7 +328,7 @@ All of a commit is read: git is told, for the check, not to follow replace refs 
 
 ### In a linked worktree
 
-The hooks of a repository are run in its linked worktrees too. There git tells a hook where the repository is in the hook's environment (`GIT_DIR`, `GIT_INDEX_FILE`), and the check goes by that for what is staged, finds the top of the linked worktree, and reads the main worktree's env files as well as its own.
+The hooks of a repository are run in its linked worktrees too. There git tells a hook where the repository is in the hook's environment (`GIT_DIR`, `GIT_INDEX_FILE`), and the check goes by that for what is staged, finds the top of the linked worktree, and reads the main worktree's env files as well as its own. Where a step of the project's has changed folder before the block of the check runs, the check finds the top itself, or says that it could not look ("Using it in a repository"); the block looks for the command at the top git names from that folder, which in a linked worktree is the folder itself: there it finds the main worktree's command, or none, and refuses.
 
 The command is looked for by the hook file, since a hook has to find the package before it can run anything of it: in the worktree's own `node_modules` first, under `node_modules/.bin/check-secrets-hook`. A linked worktree that has no such command there uses the main worktree's copy, and says in a line which of two cases it is: nothing is installed in the worktree, or what is installed there is a version of the package from before the command for hooks. The reasons for the other copy: every commit and every push needs the check, also in a worktree that only holds documents and never needed an install, and the values looked for are the main worktree's own. A worktree that has the command in its own `node_modules` always uses that one, so a branch that changes the version of the package is checked by the version it asks for; one whose install is older than the branch runs the main worktree's until the packages are installed in it again. With no copy in either place the commit or the push is refused, also a push that publishes nothing.
 
@@ -640,21 +655,6 @@ fi
 
 exit "${status}"
 ```
-
-git tells a hook where the repository, its working tree and its index are in more than one way, and in some of them the folder a hook has changed into would pass for the top, or the index would be looked for below it. The check then finds the top itself, and reads the index from there:
-
-- in the main working tree, also when the hook names the repository itself (`export GIT_DIR=…`), and for a commit of some paths only (`git commit <path>`, `git commit -a`);
-- in a linked worktree, and in a repository whose `.git` is a file that leads elsewhere (a submodule, `git init --separate-git-dir`);
-- when git was run with `--git-dir` and `--work-tree`, the first an absolute path.
-
-Where it cannot tell, it says that it could not look, and the commit is stopped:
-
-- when git names the repository to the hook by a path that is not absolute (`.git`) and the hook has changed into a folder from which that path names nothing. git names it so when it was run with a `--git-dir` that is no absolute path (`git --git-dir=.git commit`), and, in the main working tree, when it was run with `--work-tree` and no `--git-dir` (`git --work-tree=<path> commit`). In a linked worktree a hook of `git --work-tree=<path> commit` is given the repository by an absolute path, and is answered. When the folder the hook changed into is a repository of its own, the path names that one, and the check answers for it ("Limits of this version");
-- when the hook is in a folder outside the working tree;
-- when the hook is inside another repository (a submodule, a clone kept in the working tree) and its environment names the outer one: in a linked worktree; when the repository is named by a path that is not absolute beside a working tree that is named by an absolute one (`git --work-tree=<path> push`, an exported `GIT_WORK_TREE`): the path then names one repository from the working tree and another from the hook's folder; and when the working tree is named so and the repository is not named at all, where git finds the inner repository from the hook's folder. Without any of that, the check takes the inner repository for the one it was started in ("Limits of this version");
-- when the repository is kept apart from its working tree with nothing in the tree that leads to it (the files of a home folder, with `git --git-dir=… --work-tree=…`) and the hook has changed into a folder below the top. git takes whatever folder it is asked in for the top of such a tree, so the check asks the index: the folder is the top when at least one file of the index is there as the index took it down (the same file by its place on the disk, its size and its times, whatever is in it), and no file of the index is so in a folder above it. A hook that stays at the top is answered, also with tracked files deleted, changed or not checked out. A working tree named by an absolute path (`export GIT_WORK_TREE="$PWD"` as the first line of the hook, before it changes folder) is the top without that question. What the question costs and what it cannot tell is under "Limits of this version";
-- when the index that git or the hook names (`GIT_INDEX_FILE`) is not there: git would read it as an empty one. And when it is named by a path that is not absolute and there is one file at that path from the top of the working tree and another from the folder the hook is in;
-- when another variable of git's that names a path holds one that is not absolute (`GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_COMMON_DIR`, `GIT_SHALLOW_FILE`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`): from which folder it is meant, nothing says.
 
 ## Development
 
