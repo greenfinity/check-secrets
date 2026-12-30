@@ -5,28 +5,34 @@ type t = {
   // Between two things that do not continue each other, two files.
   cut: unit => unit,
   hit: unit => bool,
+  // The values that were found so far.
+  found: unit => array<string>,
 }
 
 %%private(let nothing = () => NodeJs.Buffer.alloc(0))
 
 let make = values => {
-  let needles = values->Array.map(value => value->NodeJs.Buffer.fromString)
+  let needles = values->Array.map(value => (value, value->NodeJs.Buffer.fromString))
   let tail =
-    needles->Array.reduce(0, (longest, needle) =>
+    needles->Array.reduce(0, (longest, (_, needle)) =>
       Math.Int.max(longest, needle->NodeJs.Buffer.length)
     ) - 1
   let kept = ref(nothing())
-  let hit = ref(false)
+  // Which values were found: a "yes" has to tell each of them.
+  let found = Set.make()
   {
     feed: piece => {
       let text = NodeJs.Buffer.concat([kept.contents, piece])
-      if needles->Array.some(needle => text->NodeJs.Buffer.includesBuffer(needle)) {
-        hit := true
-      }
+      needles->Array.forEach(((value, needle)) =>
+        if !(found->Set.has(value)) && text->NodeJs.Buffer.includesBuffer(needle) {
+          found->Set.add(value)
+        }
+      )
       kept :=
         text->NodeJs.Buffer.subarrayToEnd(~start=Math.Int.max(0, text->NodeJs.Buffer.length - tail))
     },
     cut: () => kept := nothing(),
-    hit: () => hit.contents,
+    hit: () => found->Set.size > 0,
+    found: () => found->Set.toArray,
   }
 }

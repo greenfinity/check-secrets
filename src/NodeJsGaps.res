@@ -15,6 +15,12 @@ module Util = {
   @module("node:util") external parseEnv: string => dict<string> = "parseEnv"
 }
 
+module Fs = {
+  // The path of a file or folder with every link on the way to it followed: two paths of
+  // one folder give the same. rescript-nodejs has no binding of it.
+  @module("node:fs") external realpathSync: string => string = "realpathSync"
+}
+
 module Error = {
   // The code of a system error (ENOENT, EISDIR, EACCES); an error of another kind has
   // none. rescript-nodejs types it as a string that is always there.
@@ -25,8 +31,13 @@ module ChildProcess = {
   // A command run to its end. rescript-nodejs' options have no maxBuffer, and its result
   // says that the status and the outputs are always there: for a command that did not
   // start Node gives null for all three, and sets `error`. Without `env` the command has
-  // the environment of this process.
-  type spawnSyncOptions = {cwd: string, maxBuffer: int, env?: dict<string>}
+  // the environment of this process; `input` is what it reads on its standard input.
+  type spawnSyncOptions = {
+    cwd: string,
+    maxBuffer: int,
+    env?: dict<string>,
+    input?: NodeJs.Buffer.t,
+  }
   type spawnSyncResult = {
     status: Nullable.t<int>,
     stdout: Nullable.t<NodeJs.Buffer.t>,

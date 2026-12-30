@@ -8,93 +8,15 @@
 //
 // The parts of the check have cases of their own, called without a process:
 // CheckSecrets_Files_vitest (which files), CheckSecrets_Values_vitest (their values),
-// CheckSecrets_Arguments_vitest; the search is called here.
+// CheckSecrets_Arguments_vitest; the search is called here. Where the env files are, in
+// folders below the root, committed or not, and in the main worktree of a linked one, has
+// its cases in CheckSecrets_Where_vitest. What makes the repositories and runs the
+// command is shared with it: TestLib_Repository.
 open Vitest
 open Expect
+open TestLib_Repository
 
-// The repository root.
-let root = NodeJs.Process.process->NodeJs.Process.cwd
-
-// The command, as a person runs it.
-let script = `${root}/bin/check-secrets.mjs`
-
-let secret = "made-up-secret-0123456789"
-
-let environment = home =>
-  Dict.fromArray([
-    ("PATH", NodeJs.Process.process->NodeJs.Process.env->Dict.get("PATH")->Option.getOr("")),
-    ("HOME", home),
-    ("GIT_CONFIG_GLOBAL", "/dev/null"),
-    ("GIT_CONFIG_NOSYSTEM", "1"),
-  ])
-
-let folders = []
-
-afterAll(() =>
-  folders->Array.forEach(folder =>
-    folder->TestLib_NodeJsGaps.Fs.rmSync({recursive: true, force: true})
-  )
-)
-
-let folder = () => {
-  let folder = `${NodeJs.Os.tmpdir()}/check-secrets-`->TestLib_NodeJsGaps.Fs.mkdtempSync
-  folders->Array.push(folder)
-  folder
-}
-
-type ran = {status: option<int>, stdout: string, stderr: string}
-
-// A command run to its end in a repository, with the test's environment. The output comes
-// as buffers. The status is None when the command did not start or a signal ended it:
-// Node gives null then, where the binding's type says int.
-let run = (repository, command, args) => {
-  let result = NodeJs.ChildProcess.spawnSync(
-    command,
-    args,
-    {cwd: repository, env: environment(repository)},
-  )
-  {
-    status: result.status->Nullable.make->Nullable.toOption,
-    stdout: result.stdout->NodeJs.Buffer.toString,
-    stderr: result.stderr->NodeJs.Buffer.toString,
-  }
-}
-
-// The output of a git command that must succeed, trimmed.
-let gitOutput = (repository, args) => {
-  let result = repository->run("git", args)
-  if result.status != Some(0) {
-    JsError.throwWithMessage(`git ${args->Array.join(" ")}: ${result.stderr}`)
-  }
-  result.stdout->String.trim
-}
-
-let git = (repository, args) =>
-  repository
-  ->gitOutput(["-c", "user.name=Test", "-c", "user.email=test@example.invalid"]->Array.concat(args))
-  ->ignore
-
-let write = (repository, name, text) =>
-  `${repository}/${name}`->NodeJs.Fs.writeFileSync(text->NodeJs.Buffer.fromString)
-
-// A repository with one commit (a README) and the env files of these names and texts,
-// which git ignores but for .env.example, as here.
-let repositoryWith = envFiles => {
-  let repository = folder()
-  repository->git(["init", "-q", "-b", "main"])
-  repository->write(".gitignore", ".env\n.env.*\n!.env.example\n")
-  repository->write("README.md", "# a test\n")
-  repository->git(["add", "-A"])
-  repository->git(["commit", "-q", "-m", "first"])
-  envFiles->Array.forEach(((name, text)) => repository->write(name, text))
-  repository
-}
-
-// The same with a .env.local of this text, or with no env file.
-let repositoryOf = envFile =>
-  repositoryWith(envFile->Option.mapOr([], text => [(".env.local", text)]))
-
-let repository = () => repositoryOf(Some(`KEY=${secret}\n`))
+afterAll(cleanUp)
 
 // Takes the content of a file away from under git: the object of that revision
 // (":name" for the staged one, "HEAD:name" for the committed one) is deleted, so that a
@@ -111,36 +33,6 @@ let loseContent = (repository, revision) => {
 let loseStaged = (repository, name) => {
   repository->loseContent(`:${name}`)
   `${repository}/${name}`->NodeJs.Fs.unlinkSync
-}
-
-let stage = (repository, name, text) => {
-  repository->write(name, text)
-  repository->git(["add", name])
-}
-
-let commit = (repository, name, text) => {
-  repository->stage(name, text)
-  repository->git(["commit", "-q", "-m", `add ${name}`])
-}
-
-type outcome = {status: option<int>, answer: string, output: string}
-
-// The exit status of a command like check-secrets and the first word of what it printed.
-let checkWith = (repository, script, args) => {
-  let result = repository->run(script, args)
-  {
-    status: result.status,
-    answer: result.stdout->String.split(":")->Array.get(0)->Option.getOr(""),
-    output: result.stdout ++ result.stderr,
-  }
-}
-
-// The same of the command of this repository.
-let check = (repository, args) => repository->checkWith(script, args)
-
-let answer = (repository, args) => {
-  let {status, answer} = repository->check(args)
-  (status, answer)
 }
 
 // The search of the check itself, piece by piece as git's output arrives.
@@ -179,6 +71,36 @@ let feed = (text, search: CheckSecrets_Searcher.t) => search.feed(text->NodeJs.B
     hitAfter([feed("made-up-", ...), feed("but-not-the-", ...), feed("secret", ...)])
     ->expect
     ->toBe(false)
+  })
+})
+
+// Which values the search found: a "yes" has to tell each of them.
+"check-secrets, the values the search found"->describe(() => {
+  let foundAfter = steps => {
+    let search = CheckSecrets_Searcher.make([
+      "other-made-up-value",
+      secret,
+      "a-third-made-up-value",
+    ])
+    steps->Array.forEach(step => step(search))
+    search.found()
+  }
+  "are none where no value is"->test(() => {
+    foundAfter([feed("nothing of a value", ...)])->expect->toEqual([])
+  })
+  "are each value that was in a piece, once, in the order they were found"->test(() => {
+    foundAfter([
+      feed(`+${secret} and ${secret}`, ...),
+      feed("nothing", ...),
+      feed(`+other-made-up-value, ${secret}`, ...),
+    ])
+    ->expect
+    ->toEqual([secret, "other-made-up-value"])
+  })
+  "have a value that was cut in two by the end of a piece"->test(() => {
+    foundAfter([feed("+a-third-made", ...), feed("-up-value;", ...)])
+    ->expect
+    ->toEqual(["a-third-made-up-value"])
   })
 })
 
@@ -360,8 +282,8 @@ let feed = (text, search: CheckSecrets_Searcher.t) => search.feed(text->NodeJs.B
   })
   "exits 2 when one of the files cannot be read, though another can"->test(() => {
     let repository = [(".env.local", `KEY=${secret}\n`)]->staged("another")
-    // A folder in the file's place.
-    `${repository}/.env.test.local`->NodeJs.Fs.mkdirSync
+    // A link that leads nowhere in the file's place.
+    repository->dangling(".env.test.local")
     let {status, output} = repository->check([])
     (status, output->String.includes("no:"))->expect->toEqual((Some(2), false))
   })
@@ -499,8 +421,8 @@ let feed = (text, search: CheckSecrets_Searcher.t) => search.feed(text->NodeJs.B
   })
   "exits 2 when .env.local cannot be read"->test(() => {
     let repository = repositoryOf(None)
-    // A folder in the file's place.
-    `${repository}/.env.local`->NodeJs.Fs.mkdirSync
+    // A link that leads nowhere in the file's place.
+    repository->dangling(".env.local")
     let {status, output} = repository->check([])
     (status, output->String.includes("no:"))->expect->toEqual((Some(2), false))
   })
@@ -799,5 +721,48 @@ let feed = (text, search: CheckSecrets_Searcher.t) => search.feed(text->NodeJs.B
     ->said
     ->expect
     ->toEqual((2, "usage: check-secrets [--tree | --commits <range>]"))
+  })
+})
+
+// What keeps the status of a "yes" when something is thrown that nothing catches, or when
+// the process has nothing left to do before it came to its end: a process of node that
+// loads the compiled check, calls the guard, and does what the guard is there for. That
+// the check calls the guard is shown by the command itself, with its output closed
+// (CheckSecrets_Report_vitest): what a process is told of a closed output is an error
+// nobody takes, and without the guard that ends it with another status.
+"check-secrets, what keeps the status of a yes"->describe(() => {
+  // How a process of node ended that ran this code, and what it wrote as errors.
+  let ended = code => {
+    let result =
+      root->run(
+        NodeJs.Process.process->NodeJs.Process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `const check = await import(${JSON.stringifyAny(
+              `${root}/src/CheckSecrets.res.mjs`,
+            )->Option.getOr("")});\n${code}`,
+        ],
+      )
+    (result.status, result.stderr)
+  }
+  "what is thrown and not caught ends the process with the status of the answer, and no word"->test(
+    () => {
+      ended(
+        `check.endAs(${CheckSecrets.yes->Int.toString});
+setTimeout(() => { throw new Error("made up"); }, 0);`,
+      )
+      ->expect
+      ->toEqual((Some(CheckSecrets.yes), ""))
+    },
+  )
+  // Node ends a process that waits for what never comes with a status of its own, 13.
+  "a process with nothing left to do ends with the status of the answer"->test(() => {
+    ended(
+      `check.endAs(${CheckSecrets.yes->Int.toString});
+await new Promise(() => {});`,
+    )
+    ->expect
+    ->toEqual((Some(CheckSecrets.yes), ""))
   })
 })

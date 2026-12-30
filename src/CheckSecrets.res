@@ -4,15 +4,22 @@
 //   check-secrets --tree          every tracked file as it is on disk, and the staged changes
 //   check-secrets --commits A..B  the changes and messages of these commits, e.g. main..HEAD
 //
-// Which env files of the repository root hold the secrets is the rule of one module,
-// CheckSecrets_Files, and is said there only. It looks for the value of every variable of
-// each, whatever its name, 8 characters or longer, in the repository of the working
-// directory. The env files are read only to know what must not get out. How a file's
-// values are read, by Node's parser and as the shell cuts them, is in CheckSecrets_Values.
+// Which env files hold the secrets, and how much of each, is the rule of one module,
+// CheckSecrets_Files, and is said there only: those of the worktree, in whatever folder,
+// for what is not committed on purpose. CheckSecrets_Listing asks git for them and reads
+// them. In a linked worktree, which has none, the env files of the main worktree are read
+// as well (CheckSecrets_Worktrees). It looks for the value of every variable of each, whatever
+// its name, 8 characters or longer, in the repository of the working directory. The env
+// files are read only to know what must not get out. How a file's values are read, by
+// Node's parser and as the shell cuts them, is in CheckSecrets_Values.
 //
 // A key that is only exported in the shell is in no file, and is not looked for.
 //
-// It prints "yes" or "no", never a value or the line that holds one.
+// It prints "yes" or "no", never a value or the line that holds one. Below a "yes" it
+// says which value is meant, by the env file and the variable that has it, and where it
+// is: the tracked file and the line, or the commit (CheckSecrets_Report). The first line
+// and the status are the answer; those lines are made after the first line is printed,
+// of a second look, and change nothing of it.
 //
 // What it cannot find: a value that is not there as it stands in the file, byte for byte:
 // one split across lines, or encoded (base64, URL-encoded, escaped, compressed). A "no" is
@@ -22,17 +29,20 @@
 //           file, or no value in any, and it says that nothing was looked for
 //   exit 1  "yes": a value is there
 //   exit 2  it could not look: git failed (a wrong range, not a repository), a file could
-//           not be read, the arguments are wrong. Never reported as "no".
+//           not be read, the main worktree of a linked one was not found, the arguments
+//           are wrong. Never reported as "no".
 //
 // These are the statuses of the command, bin/check-secrets.mjs. It runs the compiled
 // entry point in a process of its own. The entry point's own statuses for "no" and "yes"
 // are others (`no` and `yes` below), and the command answers "could not look" itself,
 // with exit 2, when the entry point ended with any status that is no answer: node could
 // not load it, something was thrown, nothing ran. The modules: the arguments
-// (CheckSecrets_Arguments), which files (CheckSecrets_Files), their values
-// (CheckSecrets_Values), the search (CheckSecrets_Searcher), git (CheckSecrets_Git), the
-// three things looked at (CheckSecrets_Modes), and the entry point (CheckSecrets_Main),
-// which only calls `main` here.
+// (CheckSecrets_Arguments), where it looks (CheckSecrets_Worktrees), which files
+// (CheckSecrets_Files, CheckSecrets_Listing), their values (CheckSecrets_Values), the search
+// (CheckSecrets_Searcher), git (CheckSecrets_Git), the three things looked at
+// (CheckSecrets_Modes), where a value is and how a "yes" tells it (CheckSecrets_Places,
+// CheckSecrets_Report), and the entry point (CheckSecrets_Main), which only calls `main`
+// here.
 
 // What the check answers. Each carries what its line says after the first words.
 type answer =
@@ -64,7 +74,8 @@ let status = answer =>
   | CouldNotLook(_) | Usage => 2
   }
 
-// The one line the check prints. It holds no value of an env file.
+// The first line the check prints, the only one of every answer but "yes". It holds no
+// value of an env file.
 let line = answer =>
   switch answer {
   | No({files, what}) => `no: no value of ${files} is in ${what}`
@@ -83,42 +94,22 @@ let line = answer =>
     | CouldNotLook(_) | Usage => Console.error(answer->line)
     }
 
-  // The code of an error of the file system, as a message names it.
-  let codeOf = (error, ~otherwise) => error->NodeJsGaps.Error.code->Option.getOr(otherwise)
+  // No line below the first: of every answer but "yes".
+  let nothingToTell = async () => []
 
-  // The secrets files of the repository's folder, by name.
-  let filesOf = root =>
-    switch root->NodeJs.Fs.readdirSync {
-    | names => Ok(names->CheckSecrets_Files.among)
-    | exception JsExn(error) =>
-      Error(
-        CouldNotLook(
-          `the files of the repository's folder could not be listed (${error->codeOf(
-              ~otherwise="undefined",
-            )})`,
-        ),
-      )
+  // The env files that are read, with their values: of the worktree the check runs in,
+  // and of the main worktree when that is another. Both are read before anything is
+  // answered: what could not be listed or read is no "no".
+  let readOf = ({root, main}: CheckSecrets_Worktrees.t, ~environment) =>
+    switch (root->CheckSecrets_Listing.readIn(~environment), main) {
+    | (Error(reason), _) => Error(reason)
+    | (Ok(here), None) => Ok([(root, false, here)])
+    | (Ok(here), Some({root: mainRoot, environment})) =>
+      switch mainRoot->CheckSecrets_Listing.readIn(~environment) {
+      | Ok(main) => Ok([(root, false, here), (mainRoot, true, main)])
+      | Error(reason) => Error(`in the main worktree ${mainRoot}: ${reason}`)
+      }
     }
-
-  // The values of these files. Every file is read before anything is answered: one that
-  // cannot be read is no "no".
-  let valuesIn = (root, names) =>
-    names->Array.reduce(Ok([]), (values, name) =>
-      values->Result.flatMap(values =>
-        switch NodeJs.Path.join2(root, name)
-        ->NodeJs.Fs.readFileSync
-        ->NodeJs.Buffer.toString
-        ->CheckSecrets_Values.valuesOf {
-        | found => Ok(values->Array.concat(found))
-        | exception JsExn(error) =>
-          Error(
-            CouldNotLook(
-              `${name} could not be read (${error->codeOf(~otherwise="it is not an env file")})`,
-            ),
-          )
-        }
-      )
-    )
 
   // Looks at what the mode names, and says what that was.
   let look = async (mode: CheckSecrets_Arguments.t, ~root, ~search, ~environment) =>
@@ -141,45 +132,136 @@ let line = answer =>
       )
     }
 
-  // The answer for a repository's folder, once its top is known.
-  let answerIn = async (root, ~mode, ~environment) =>
-    switch root->filesOf {
-    | Error(answer) => answer
-    | Ok([]) => NothingLookedFor(CheckSecrets_Files.noneIn(root))
-    | Ok(names) =>
-      let files = names->Array.join(", ")
-      switch root->valuesIn(names)->Result.map(CheckSecrets_Values.lookedFor) {
-      | Error(answer) => answer
-      | Ok([]) =>
+  // The env files that were read as the lines below a "yes" name them, each with its
+  // values to look for and what tells them: those of the file on disk, and those of its
+  // staged version.
+  let namedOf = read =>
+    read->Array.flatMap(((_, ofMain, read)) =>
+      read->Array.map(({name, named, staged}: CheckSecrets_Listing.read) => (
+        ofMain ? `${name} of the main worktree` : name,
+        named,
+        staged,
+      ))
+    )
+
+  // The answer for a worktree, once its top and its main worktree are known; and what
+  // makes the lines that tell a "yes", when it is called.
+  let answerIn = async (worktrees: CheckSecrets_Worktrees.t, ~mode, ~environment) =>
+    switch worktrees->readOf(~environment) {
+    | Error(reason) => (CouldNotLook(reason), nothingToTell)
+    | Ok(read) if read->Array.every(((_, _, read)) => read == []) => (
         NothingLookedFor(
-          `there is no value of ${CheckSecrets_Values.shortest->Int.toString} characters or more in ${files}`,
+          CheckSecrets_Files.noneIn(
+            worktrees.root,
+            ~main=?worktrees.main->Option.map(({root}) => root),
+          ),
+        ),
+        nothingToTell,
+      )
+    | Ok(read) =>
+      let files =
+        read
+        ->Array.map(((root, ofMain, read)): CheckSecrets_Files.found => {
+          root,
+          paths: read->Array.map(({name}) => name),
+          ofMain,
+        })
+        ->CheckSecrets_Files.named
+      switch read
+      ->Array.flatMap(((_, _, read)) => read->Array.flatMap(({values}) => values))
+      ->CheckSecrets_Values.lookedFor {
+      | [] =>
+        // The values that were left out as published are no values to look for: when they
+        // were all there was, the reason says so.
+        let published =
+          read
+          ->Array.flatMap(((_, _, read)) => read->Array.flatMap(({published}) => published))
+          ->CheckSecrets_Values.lookedFor
+        (
+          NothingLookedFor(
+            `there is no value of ${CheckSecrets_Values.shortest->Int.toString} characters or more in ${files}${published == []
+                ? ""
+                : " that is not committed in an env file"}`,
+          ),
+          nothingToTell,
         )
-      | Ok(values) =>
+      | values =>
         let search = CheckSecrets_Searcher.make(values)
-        switch await mode->look(~root, ~search, ~environment) {
-        | Error(reason) => CouldNotLook(reason)
-        | Ok(what) => search.hit() ? Yes({files, what}) : No({files, what})
+        switch await mode->look(~root=worktrees.root, ~search, ~environment) {
+        | Error(reason) => (CouldNotLook(reason), nothingToTell)
+        // The answer is given here. What tells it is made after it, of a second look.
+        | Ok(what) if search.hit() => (
+            Yes({files, what}),
+            () =>
+              read
+              ->namedOf
+              ->CheckSecrets_Report.told(
+                ~mode,
+                ~root=worktrees.root,
+                ~environment,
+                ~first=search.found(),
+              ),
+          )
+        | Ok(what) => (No({files, what}), nothingToTell)
         }
       }
     }
 )
 
 // The answer to these arguments, in the repository of this working directory, with git
-// run in this environment (CheckSecrets_Git: None is that of the check's own process).
-let answer = async (~cwd, ~arguments, ~environment) =>
+// run in this environment (CheckSecrets_Git: None is that of the check's own process);
+// and what makes the lines that tell a "yes" below its first line, when it is called:
+// none for any other answer. The answer does not wait for those lines, and is not
+// changed by them.
+let answered = async (~cwd, ~arguments, ~environment) =>
   switch arguments->CheckSecrets_Arguments.parse {
-  | None => Usage
+  | None => (Usage, nothingToTell)
   | Some(mode) =>
-    switch CheckSecrets_Git.output(cwd, ["rev-parse", "--show-toplevel"], ~environment) {
-    | Error(reason) => CouldNotLook(reason)
-    | Ok(root) => await root->String.trim->answerIn(~mode, ~environment)
+    switch cwd->CheckSecrets_Worktrees.find(~environment) {
+    | Error(reason) => (CouldNotLook(reason), nothingToTell)
+    | Ok(worktrees) => await worktrees->answerIn(~mode, ~environment)
     }
   }
 
-// Prints the answer, and gives the status the process ends with. git runs with the
-// environment of the process.
+// The answer alone.
+let answer = async (~cwd, ~arguments, ~environment) => {
+  let (answer, _) = await answered(~cwd, ~arguments, ~environment)
+  answer
+}
+
+%%private(let process = NodeJsGaps.Process.process)
+
+// From here on the process ends with this status, that of the answer, in two cases in
+// which it would end with another: when something is thrown that nothing catches, and
+// when it has nothing left to do before `main` came to its end. Nothing of what tells a
+// "yes" changes the status. An output that was closed, by a reader that took the first
+// line or none, is the first case: what the process is told of it is an error nobody
+// takes, which is thrown. A signal that ends the process is none of this: a check that
+// was killed has not answered (bin/check-secrets.mjs says so).
+let endAs = status => {
+  process->NodeJsGaps.Process.setExitCode(status)
+  process
+  ->NodeJs.Process.onUncaughtException((_, _) => process->NodeJs.Process.exitWithCode(status))
+  ->ignore
+}
+
+// Prints the answer, then the lines that tell a "yes", and gives the status the process
+// ends with: that of the answer, whatever became of those lines, as long as the process
+// is not ended from outside. git runs with the environment of the process.
 let main = async (~cwd, ~arguments) => {
-  let answer = await answer(~cwd, ~arguments, ~environment=None)
+  let (answer, tell) = await answered(~cwd, ~arguments, ~environment=None)
+  switch answer {
+  | Yes(_) => endAs(answer->status)
+  | No(_) | NothingLookedFor(_) | CouldNotLook(_) | Usage => ()
+  }
   answer->print
+  try {
+    switch await tell() {
+    | [] => ()
+    | told => Console.log(told->Array.join("\n"))
+    }
+  } catch {
+  | _ => ()
+  }
   answer->status
 }
