@@ -625,6 +625,67 @@ let reason = ((outcome: CheckSecrets_InstallHooks.outcome, _)) =>
   },
 )
 
+// Where the repository and its top are, the installer is told as the check is: what the
+// check cannot tell, the installer does not guess, and what git is given after that
+// names the repository by absolute paths.
+"check-secrets install-hooks, where the environment names the repository"->describe(() => {
+  let withMore = (folder, more) => Some(
+    Dict.fromArray(environment(folder)->Dict.toArray->Array.concat(more)),
+  )
+  // git would take the folder for the top of that repository's working tree, and the
+  // hooks of the one would be written into the other by the other's setting.
+  "in the working tree of another repository than the environment names, it writes nothing"->test(
+    () => {
+      let named = emptyRepository()
+      let other = emptyRepository()
+      named->git(["config", "core.hooksPath", "hooks-of-the-named-one"])
+      let (outcome, lines) = CheckSecrets_InstallHooks.run(
+        ~cwd=other,
+        ~arguments=[],
+        ~environment=other->withMore([("GIT_DIR", `${named->top}/.git`)]),
+      )
+      (
+        switch outcome {
+        | CouldNot(reason) =>
+          reason->String.startsWith(
+            "where the repository and the top of its working tree are could not be told from this folder (the top of the working tree could not be told: the working directory, ",
+          ) && reason->String.includes("is in the working tree of another repository")
+        | InPlace | NotInPlace | Usage => false
+        },
+        lines,
+        `${other}/hooks-of-the-named-one`->NodeJs.Fs.existsSync,
+        `${other}/.githooks`->NodeJs.Fs.existsSync,
+      )
+      ->expect
+      ->toEqual((true, [], false, false))
+    },
+  )
+  // The path names the repository from the folder of the project, and from the top,
+  // where git is run after that, another place: git is given the absolute one.
+  "with the repository named by a path from the project's folder, below the top, it writes the hooks of the top"->test(
+    () => {
+      let repository = folder()
+      repository->git(["init", "-q", "-b", "main"])
+      repository->git(["config", "core.hooksPath", "web/.githooks"])
+      repository->write(".gitignore", "node_modules\n")
+      repository->installIn("web")
+      (
+        CheckSecrets_InstallHooks.run(
+          ~cwd=`${repository}/web`,
+          ~arguments=[],
+          ~environment=repository->withMore([("GIT_DIR", "../.git")]),
+        ),
+        `${repository}/web/web`->NodeJs.Fs.existsSync,
+      )
+      ->expect
+      ->toEqual((
+        (InPlace, ["web/.githooks/pre-commit: created", "web/.githooks/pre-push: created"]),
+        false,
+      ))
+    },
+  )
+})
+
 "check-secrets install-hooks, the folder of the hooks"->describe(() => {
   // git's own folder of hooks is not committed: a hook there protects one clone.
   "writes nothing where core.hooksPath is not set, and says why"->test(() => {
@@ -795,7 +856,12 @@ let reason = ((outcome: CheckSecrets_InstallHooks.outcome, _)) =>
     folder()
     ->installHooks([])
     ->reason
-    ->Option.map(reason => reason->String.startsWith("this is no worktree of a git repository ("))
+    ->Option.map(
+      reason =>
+        reason->String.startsWith(
+          "where the repository and the top of its working tree are could not be told from this folder (git rev-parse failed",
+        ),
+    )
     ->expect
     ->toEqual(Some(true))
   })

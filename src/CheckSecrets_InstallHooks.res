@@ -387,9 +387,14 @@ let command = "node_modules/.bin/check-secrets-hook"
 // with the lines to print: one for each hook file, and after them what else there is to
 // say.
 //
-// The top of the worktree is found as the check finds it (CheckSecrets_Worktrees.top):
-// run by a git hook, in a folder below the top, git would name that folder as the top.
-// The folder of the project is where this one is from that top.
+// Where the repository and the top of its working tree are is told as the check tells it
+// (CheckSecrets_Worktrees.top): run by a git hook, in a folder below the top, git would
+// name that folder as the top; and where the check says that it cannot tell (a folder
+// in the working tree of another repository than the environment names, for one), the
+// installer writes nothing. The folder of the project is where this one is from that
+// top. Every git command after that is run as the check runs its own: in the top
+// folder, in the environment that names the repository, its working tree and its index
+// by absolute paths.
 let run = (~cwd, ~arguments, ~environment) =>
   switch arguments->parse {
   | None => (Usage, [])
@@ -397,25 +402,31 @@ let run = (~cwd, ~arguments, ~environment) =>
     let located =
       cwd
       ->CheckSecrets_Worktrees.top(~environment)
-      ->Result.flatMap(((top, _)) => {
+      ->Result.flatMap(((top, told)) => {
         let top = top->real
         switch cwd->real->below(~top) {
         | None => Error(`git names ${top} as the top of the worktree, and this folder is not in it`)
         | Some(folder) =>
-          configured(~top, ~environment)->Result.map(configured => (
+          configured(~top, ~environment=told)->Result.map(configured => (
             top,
+            told,
             folder->String.split(NodeJs.Path.sep)->Array.join("/"),
             configured,
           ))
         }
       })
     switch located {
-    | Error(reason) => (CouldNot(`this is no worktree of a git repository (${reason})`), [])
-    | Ok((top, folder, configured)) =>
+    | Error(reason) => (
+        CouldNot(
+          `where the repository and the top of its working tree are could not be told from this folder (${reason})`,
+        ),
+        [],
+      )
+    | Ok((top, told, folder, configured)) =>
       let project = folder == "" ? top : `${top}/${folder}`
       let values = top->projectIn(folder)
       let parses = parses(~cwd=top, ~environment)
-      switch hooksFolder(~top, ~project, ~hooksDir, ~configured, ~environment) {
+      switch hooksFolder(~top, ~project, ~hooksDir, ~configured, ~environment=told) {
       | Error(reason) => (CouldNot(reason), [])
       | Ok(_) if !checking && !(`${project}/${command}`->exists) => (
           CouldNot(
