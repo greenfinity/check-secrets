@@ -19,6 +19,8 @@
     "dotenv",
     "git",
     "pre-commit",
+    "pre-push",
+    "git-hooks",
     "cli",
     "rescript"
   ],
@@ -26,7 +28,10 @@
   "engines": {
     "node": ">=22"
   },
-  "bin": "./bin/check-secrets.mjs",
+  "bin": {
+    "check-secrets": "./bin/check-secrets.mjs",
+    "check-secrets-hook": "./bin/check-secrets-hook"
+  },
   "files": [
     "bin",
     "src",

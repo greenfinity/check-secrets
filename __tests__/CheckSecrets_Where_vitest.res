@@ -165,9 +165,9 @@ let repositoryFrom = (~ignore, ~committed, ~written) => {
   "exits 2 when git cannot open a folder of the repository"->test(() => {
     let repository = repositoryWith([("closed/.env", `KEY=${secret}\n`)])
     repository->stage("config.js", `const key = "${secret}";\n`)
-    `${repository}/closed`->TestLib_NodeJsGaps.Fs.chmodSync(0o000)
+    `${repository}/closed`->NodeJsGaps.Fs.chmodSync(0o000)
     let {status, output} = repository->check([])
-    `${repository}/closed`->TestLib_NodeJsGaps.Fs.chmodSync(0o755)
+    `${repository}/closed`->NodeJsGaps.Fs.chmodSync(0o755)
     (status, output->String.includes("no:"))->expect->toEqual((Some(2), false))
   })
 })
@@ -588,9 +588,9 @@ let repositoryFrom = (~ignore, ~committed, ~written) => {
   "exits 2 when the committed env file cannot be read on disk"->test(() => {
     let repository = filledWith([("closed/.env.production", `SETTING=${known}-closed\n`)])
     repository->stage("config.js", `export const key = "another";\n`)
-    `${repository}/closed`->TestLib_NodeJsGaps.Fs.chmodSync(0o444)
+    `${repository}/closed`->NodeJsGaps.Fs.chmodSync(0o444)
     let {status, output} = repository->check([])
-    `${repository}/closed`->TestLib_NodeJsGaps.Fs.chmodSync(0o755)
+    `${repository}/closed`->NodeJsGaps.Fs.chmodSync(0o755)
     (status, output->String.includes("no:"))->expect->toEqual((Some(2), false))
   })
   "exits 2 when the staged version of an env file cannot be read"->test(() => {
@@ -674,9 +674,9 @@ let repositoryFrom = (~ignore, ~committed, ~written) => {
       ~written=[("closed/.env", `KEY=${secret}\n`), (".env.local", `KEY=${second}\n`)],
     )
     repository->stage("config.js", `const key = "another";\n`)
-    `${repository}/closed`->TestLib_NodeJsGaps.Fs.chmodSync(0o000)
+    `${repository}/closed`->NodeJsGaps.Fs.chmodSync(0o000)
     let answered = repository->said([])
-    `${repository}/closed`->TestLib_NodeJsGaps.Fs.chmodSync(0o755)
+    `${repository}/closed`->NodeJsGaps.Fs.chmodSync(0o755)
     answered->expect->toEqual((Some(0), "no: no value of .env.local is in the staged changes"))
   })
 })
@@ -909,9 +909,9 @@ let repositoryFrom = (~ignore, ~committed, ~written) => {
     main->write("closed/.env", `KEY=${third}\n`)
     let worktree = main->linked
     worktree->stage("config.js", `const key = "another";\n`)
-    `${main}/closed`->TestLib_NodeJsGaps.Fs.chmodSync(0o000)
+    `${main}/closed`->NodeJsGaps.Fs.chmodSync(0o000)
     let {status, output} = worktree->check([])
-    `${main}/closed`->TestLib_NodeJsGaps.Fs.chmodSync(0o755)
+    `${main}/closed`->NodeJsGaps.Fs.chmodSync(0o755)
     (status, output->String.includes("no:"))->expect->toEqual((Some(2), false))
   })
   // The git folder of a submodule is in the repository above it, and that folder is what
@@ -1404,7 +1404,7 @@ let repositoryFrom = (~ignore, ~committed, ~written) => {
       clean->NodeJs.Fs.writeFileSync(
         `#!/bin/sh\nprintf '\\000ENCRYPTED\\000'\nLC_ALL=C tr 'a-zA-Z0-9' '\\200-\\275'\n`->NodeJs.Buffer.fromString,
       )
-      clean->TestLib_NodeJsGaps.Fs.chmodSync(0o755)
+      clean->NodeJsGaps.Fs.chmodSync(0o755)
       repository->git(["config", "filter.encrypted.clean", clean])
       repository->write(".gitattributes", ".env filter=encrypted\n")
       repository->write(".env", `KEY=${secret}\n`)
@@ -1436,7 +1436,7 @@ let repositoryFrom = (~ignore, ~committed, ~written) => {
         clean->NodeJs.Fs.writeFileSync(
           `#!/bin/sh\nprintf '\\000ENCRYPTED\\000'\nLC_ALL=C tr 'a-zA-Z0-9' '\\200-\\275'\n`->NodeJs.Buffer.fromString,
         )
-        clean->TestLib_NodeJsGaps.Fs.chmodSync(0o755)
+        clean->NodeJsGaps.Fs.chmodSync(0o755)
         repository->git(["config", "filter.encrypted.clean", clean])
         repository->write(".gitattributes", ".env.production filter=encrypted\n")
         repository->write(".env.production", `KEY=${secret}\n`)

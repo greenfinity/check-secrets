@@ -1958,9 +1958,9 @@ let shown = (repository, args, text) => {
     async () => {
       let repository = repository()
       repository->commitAll([("a.txt", `${secret}\n`), ("closed.txt", "nothing\n")])
-      `${repository}/closed.txt`->TestLib_NodeJsGaps.Fs.chmodSync(0o000)
+      `${repository}/closed.txt`->NodeJsGaps.Fs.chmodSync(0o000)
       let lines = await repository->told(Tree)
-      `${repository}/closed.txt`->TestLib_NodeJsGaps.Fs.chmodSync(0o644)
+      `${repository}/closed.txt`->NodeJsGaps.Fs.chmodSync(0o644)
       lines->expect->toEqual(["  the value of KEY in .env.local:", "    a.txt, line 1", stopped])
     },
   )

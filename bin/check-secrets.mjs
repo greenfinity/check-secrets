@@ -5,6 +5,10 @@
 //   check-secrets --tree          every tracked file as it is on disk, and the staged changes
 //   check-secrets --commits A..B  the changes and messages of these commits, e.g. main..HEAD
 //
+//   check-secrets install-hooks   writes the hook files of a project, which ask the same
+//                                 before every commit and every push; with --check it says
+//                                 whether they are written (src/CheckSecrets_InstallHooks.res)
+//
 // The check is ReScript, in src/: CheckSecrets.res and the CheckSecrets_* modules, where
 // what it looks for is described (which env files: CheckSecrets_Files.res). This is the
 // command: it runs the compiled entry point of the check in a process of its own, and
@@ -20,6 +24,10 @@
 //   exit 0  "no", or nothing was looked for
 //   exit 1  "yes": a value is there
 //   exit 2  it could not look. Never reported as "no".
+//
+// Of install-hooks: 0 when the hook files have the block, 1 when one has not, 2 when it
+// could do nothing; the entry point gives it the statuses of "no" and of "yes" for the
+// first two.
 //
 // This file is plain JavaScript and imports modules of Node only, so that it loads where
 // the check cannot: it is the one that has to say so.
