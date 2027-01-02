@@ -1,7 +1,7 @@
 {
   "name": "@greenfinity/check-secrets",
   "description": "A command that says whether a value of a repository's git-ignored env files is in the staged changes, in the tracked files or in a range of commits",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "license": "MIT",
   "author": "Balazs Ree <ree@greenfinity.hu>",
   "type": "module",
